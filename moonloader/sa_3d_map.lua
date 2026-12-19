@@ -1,7 +1,7 @@
 script_name('SA 3D Map')
 script_author('local')
-script_version('1.0')
-script_description('3D-карта штата в меню паузы (пункт "Карта"). Геометрия - настоящие модели игры, рендер через Direct3D с z-буфером. /map3d - открыть вне меню.')
+script_version('1.1')
+script_description('3D-карта штата в меню паузы (пункт "Карта"). Геометрия - настоящие модели игры, рендер через Direct3D с z-буфером. /map3d - открыть вне меню, /map3d on|off, /radar3d on|off.')
 script_properties('work-in-pause')
 
 require 'lib.moonloader'
@@ -57,6 +57,7 @@ local SIG = {
     SetTransform = HR .. '(__stdcall*)(void*, int, const S3D_MATRIX*)',
     SetViewport = HR .. '(__stdcall*)(void*, const S3D_VIEWPORT*)',
     SetRenderState = HR .. '(__stdcall*)(void*, int, unsigned long)',
+    GetRenderState = HR .. '(__stdcall*)(void*, int, unsigned long*)',
     CreateStateBlock = HR .. '(__stdcall*)(void*, int, void**)',
     SetTexture = HR .. '(__stdcall*)(void*, unsigned long, void*)',
     SetTextureStageState = HR .. '(__stdcall*)(void*, unsigned long, int, unsigned long)',
@@ -82,7 +83,7 @@ local DEV_IDX = {
     TestCooperativeLevel = 3, CreateTexture = 23, CreateVertexBuffer = 26, CreateIndexBuffer = 27,
     CreateRenderTarget = 28, CreateDepthStencilSurface = 29, StretchRect = 34, SetRenderTarget = 37,
     GetRenderTarget = 38, SetDepthStencilSurface = 39, GetDepthStencilSurface = 40, BeginScene = 41,
-    EndScene = 42, Clear = 43, SetTransform = 44, SetViewport = 47, SetRenderState = 57,
+    EndScene = 42, Clear = 43, SetTransform = 44, SetViewport = 47, SetRenderState = 57, GetRenderState = 58,
     CreateStateBlock = 59, SetTexture = 65, SetTextureStageState = 67, SetSamplerState = 69,
     DrawPrimitiveUP = 83, DrawIndexedPrimitive = 82,
     CreateVertexDeclaration = 86, SetVertexDeclaration = 87, SetFVF = 89, CreateVertexShader = 91,
@@ -135,8 +136,8 @@ local data = {
     vertOffset = 0, idxOffset = 0,
 }
 
-local settings = { radarZoom = 1.0, autopilot = false, autopilotKey = 0x4A, night = true, nightBrightness = 100, wide = false,
-    voice = true, voiceVolume = 80, voicePack = '' }
+local settings = { radarZoom = 1.0, radarSize = 1.0, map3d = true, radar3d = true, autopilot = false, autopilotKey = 0x4A, night = true, nightBrightness = 100, wide = false,
+    voice = true, voiceVolume = 80, voicePack = '', places = true, placesRadar = true, legend = true, hideCats = '' }
 -- Игровые часы GTA уже учитывают установленное сервером время игрока.
 data.light, data.nextClock = 0, 0
 data.fx = { {'shadows','ТЕНИ ЗДАНИЙ'}, {'sunset','РАССВЕТ И ЗАКАТ'},
@@ -415,7 +416,7 @@ function data.uploadExpanded()
             gpu.file:close(); gpu.file, data.stage = nil, nil
             gpu.uploaded = true
             collectgarbage()
-            print('[SA 3D Map] ModernCore: ' .. #gpu.chunks .. ' buffers')
+            print('[SA 3D Map] ModernCore: ' .. #gpu.chunks .. ' buffers, own smoothing')
             return true
         end
         local bt = data.batches[b]
@@ -559,6 +560,13 @@ local function uploadProgress()
     return done / math.max(1, vbytes + ibytes)
 end
 
+-- ModernCore не сглаживает отдельные поверхности (4x MSAA там не действует), поэтому с ним
+-- картинка рисуется вдвое крупнее, а ImGui уменьшает её с усреднением четырёх точек
+function data.superSize(w, h)
+    if not gpu.expand or data.noSuper then return w, h end
+    local f = w * h * 4 <= 15000000 and 2 or 1.5
+    return math.floor(w * f), math.floor(h * f)
+end
 -- t: gpu (большая карта) или radarT
 local function ensureTargets(t, w, h)
     if t.rtTex ~= nil and t.w == w and t.h == h then return true end
@@ -568,7 +576,7 @@ local function ensureTargets(t, w, h)
     if vfn(t.rtTex, 18, SIG.GetSurfaceLevel)(t.rtTex, 0, ppv) < 0 then gpu.failed = 'GetSurfaceLevel'; return false end
     t.rtSurf = ppv[0]
     t.samples = 0
-    for _, ms in ipairs({ 4, 2 }) do
+    for _, ms in ipairs(gpu.expand and {} or { 4, 2 }) do
         if D.CreateRenderTarget(dev, w, h, 21, ms, 0, 0, ppv, nil) >= 0 then
             local surf = ppv[0]
             local okDepth = false
@@ -826,7 +834,7 @@ function data.cast(p,M)
     rs(dev,60,data.argbColor(31,38,60,alpha))
     D.SetFVF(dev,4)
     for i=0,3 do
-        buffer[4*i],buffer[4*i+1],buffer[4*i+2],buffer[4*i+3]=(i%2)*p.w-.5,math.floor(i/2)*p.h-.5,0,1
+        buffer[4*i],buffer[4*i+1],buffer[4*i+2],buffer[4*i+3]=(i%2)*(p.sw or p.w)-.5,math.floor(i/2)*(p.sh or p.h)-.5,0,1
     end
     D.DrawPrimitiveUP(dev,5,2,buffer,16)
     rs(dev,23,4);rs(dev,52,0)
@@ -898,7 +906,7 @@ function data.zonePass(p,M,list,blink)
         rs(dev,168,7);rs(dev,27,1);rs(dev,23,8);rs(dev,60,argb)
         D.SetFVF(dev,4)
         for i=0,3 do
-            buffer[4*i],buffer[4*i+1],buffer[4*i+2],buffer[4*i+3]=(i%2)*p.w-.5,math.floor(i/2)*p.h-.5,0,1
+            buffer[4*i],buffer[4*i+1],buffer[4*i+2],buffer[4*i+3]=(i%2)*(p.sw or p.w)-.5,math.floor(i/2)*(p.sh or p.h)-.5,0,1
         end
         D.DrawPrimitiveUP(dev,5,2,buffer,16)
         rs(dev,23,4);rs(dev,52,0)
@@ -906,8 +914,9 @@ function data.zonePass(p,M,list,blink)
     for _,g in ipairs(order) do
         begin()
         for _,z in ipairs(g) do box(z.x0,z.y0,z.x1,z.y1) end
-        paint(data.argbColor(g.c.r,g.c.g,g.c.b,g.c.a))
+        paint(data.argbColor(g.c.r,g.c.g,g.c.b,math.min(p.zoneCap or 255,g.c.a)))
     end
+    if p.radar then return end
     local w=.7/p.ppm
     begin()
     for _,g in ipairs(order) do
@@ -963,7 +972,7 @@ local function renderScene(p)
     r=math.floor(r*(1-.19*cool))
     g=math.floor(g*(1-.13*warm-.055*cool))
     blue=math.floor(blue*(1-.32*warm))
-    local shadows=p.hasStencil and sky.sun and data.roofs and p.ppm>=.86
+    local shadows=not p.radar and p.hasStencil and sky.sun and data.roofs and p.ppm>=.86
     local M = viewProj(p)
     local dmin, dmax = 1e18, -1e18
     for b = 0, data.numBatches - 1 do
@@ -984,7 +993,7 @@ local function renderScene(p)
     local zoneList
     if p.zones and p.hasStencil then zoneList,dmin,dmax=data.zoneRange(M,dmin,dmax) end
     fitDepth(M, dmin, dmax)
-    viewport.X, viewport.Y, viewport.Width, viewport.Height, viewport.MinZ, viewport.MaxZ = 0, 0, p.w, p.h, 0, 1
+    viewport.X, viewport.Y, viewport.Width, viewport.Height, viewport.MinZ, viewport.MaxZ = 0, 0, p.sw or p.w, p.sh or p.h, 0, 1
     D.SetViewport(dev, viewport)
     local water = data.argbColor(math.floor(116*r/255), math.floor(149*g/255), math.floor(165*blue/255),255)
     D.Clear(dev, 0, nil, 3, water, 1.0, 0)
@@ -1076,7 +1085,16 @@ end
 
 -- рисует вид p в поверхности t (gpu или radarT)
 local function renderTo(t, p)
-    if not ensureTargets(t, p.w, p.h) then return false end
+    p.sw, p.sh = p.w, p.h
+    if p.super ~= false then p.sw, p.sh = data.superSize(p.w, p.h) end
+    if not ensureTargets(t, p.sw, p.sh) then
+        if p.sw == p.w then return false end
+        -- не хватило видеопамяти: обычный размер
+        data.noSuper, gpu.failed = true, nil
+        print('[SA 3D Map] no memory for smoothing')
+        p.sw, p.sh = p.w, p.h
+        if not ensureTargets(t, p.w, p.h) then return false end
+    end
     p.hasStencil = p.hasStencil and t.stencil == true
     if gpu.sb == nil then
         if D.CreateStateBlock(dev, 1, ppv) < 0 then gpu.failed = 'CreateStateBlock'; return false end
@@ -1155,11 +1173,18 @@ local function radarPresent()
     if not (range > 1 and range < 100000) or math.abs(c * c + s * s - 1) > 0.05 then return end
     local sh = radar.shot
     local wide=settings.wide and radar.blipsHooked or false
-    if radar.ready and sh.wide==wide and sh.x == ox and sh.y == oy and sh.c == c and sh.s == s and sh.range == range and sh.sky == data.sky.key and sh.light == data.light and (data.light == 0 or sh.brightness == settings.nightBrightness) then return end
-    local S = RADAR_RT
-    local p = { x = ox, y = oy, z = groundZ(ox, oy), yaw = math.deg(math.atan2(-s, c)), tilt = 90, ppm = (S / 2) / range / (wide and 1.76 or 1), w = S, h = S }
+    local overlay = settings.wide or settings.radarSize ~= 1
+    if not overlay then data.radarPixels = nil end
+    local blink = false
+    if os.clock() % 1 < .5 then
+        for _, z in data.orderedZones() do if z.flash then blink = true; break end end
+    end
+    if radar.ready and sh.size==(data.radarPixels or RADAR_RT) and sh.overlay==overlay and sh.zoneRevision==data.zoneRevision and sh.blink==blink and sh.wide==wide and sh.x == ox and sh.y == oy and sh.c == c and sh.s == s and sh.range == range and sh.sky == data.sky.key and sh.light == data.light and (data.light == 0 or sh.brightness == settings.nightBrightness) then return end
+    local S = data.radarPixels or RADAR_RT
+    local p = { radar = true, super = overlay, hasStencil = true, zones = next(zones) ~= nil, blink = blink, zoneCap = wide and 119 or 100, x = ox, y = oy, z = groundZ(ox, oy), yaw = math.deg(math.atan2(-s, c)), tilt = 90, ppm = (S / 2) / range / (wide and 1.76 or 1), w = S, h = S }
     if renderTo(radarT, p) then
-        sh.wide=wide
+        sh.overlay = overlay
+        sh.wide, sh.size, sh.zoned, sh.zoneRevision, sh.blink = wide, S, p.zoned, data.zoneRevision, blink
         sh.sky, sh.light, sh.brightness = data.sky.key, data.light, settings.nightBrightness
         sh.x, sh.y, sh.c, sh.s, sh.range = ox, oy, c, s, range
         radar.ready = true
@@ -1169,6 +1194,11 @@ end
 local function onPresent()
     local p = request
     request = nil
+    if radar.masked then
+        -- сюда попасть нельзя: запрет снимается при рисовании иконок; на всякий случай больше не прячем
+        data.radarMask(false); radar.noMask = true
+        print('[SA 3D Map] radar mask was left on')
+    end
     if not data.ok or gpu.failed then return end
     if not initDevice() then return end
     if D.TestCooperativeLevel(dev) ~= 0 then gpu.lost = true; return end
@@ -1186,8 +1216,10 @@ local function onPresent()
             for _, z in data.orderedZones() do if z.flash then p.blink = true; break end end
         end
     end
+    local sw, sh = 0, 0
+    if p then sw, sh = data.superSize(p.w, p.h) end
     if p and not (shot.valid and shot.x == p.x and shot.y == p.y and shot.z == p.z and shot.yaw == p.yaw and shot.tilt == p.tilt
-        and not shot.flat and shot.zoneRevision == data.zoneRevision and shot.blink == p.blink and shot.ppm == p.ppm and shot.w == p.w and shot.h == p.h and gpu.w == p.w and gpu.h == p.h and shot.sky == data.sky.key and shot.light == data.light and (data.light == 0 or shot.brightness == settings.nightBrightness)) then
+        and not shot.flat and shot.zoneRevision == data.zoneRevision and shot.blink == p.blink and shot.ppm == p.ppm and shot.w == p.w and shot.h == p.h and gpu.w == sw and gpu.h == sh and shot.sky == data.sky.key and shot.light == data.light and (data.light == 0 or shot.brightness == settings.nightBrightness)) then
         if renderTo(gpu, p) then
             shot.flat=false
             shot.valid = true
@@ -1200,6 +1232,12 @@ local function onPresent()
 end
 
 addEventHandler('onD3DPresent', function()
+    if data.ready then
+        data.stepAt = os.clock()
+        local okS, errS = pcall(data.step)
+        if not okS and data.stepErr ~= tostring(errS) then data.stepErr = tostring(errS); print('[SA 3D Map] step: ' .. data.stepErr) end
+        ffi.typeof('int')   -- FFI снова за основным потоком, а не за сопрограммой маршрута
+    end
     local t0 = os.clock()
     local ok, err = pcall(onPresent)
     data.tPresent = (data.tPresent or 0) + os.clock() - t0
@@ -1783,6 +1821,25 @@ local function drawRadarPin(c, s, range, ox, oy)
     drawSolid(routeVerts, nv, argb(255, 255, 255, 255))
 end
 
+-- прямоугольный или увеличенный радар целиком рисует ImGui, круглый радар игры под ним прячется
+function data.radarOverlay()
+    return radar.blipsHooked and not radar.noMask and (settings.wide or settings.radarSize ~= 1)
+        and radar.shot.wide == settings.wide
+end
+local maskOld = ffi.new('unsigned long[1]')
+-- запрет записи цвета: игра "рисует" диск радара, стрелку и север, но на экране их нет
+function data.radarMask(on)
+    if on then
+        maskOld[0] = 15
+        if D.GetRenderState(dev, 168, maskOld) < 0 or maskOld[0] == 0 then maskOld[0] = 15 end
+        D.SetRenderState(dev, 168, 0)
+        radar.masked = true
+    elseif radar.masked then
+        radar.masked = false
+        D.SetRenderState(dev, 168, maskOld[0])
+    end
+end
+
 -- true: наша карта нарисована; false: пусть рисует игра
 local function drawRadarOurs()
     if not (radar.ready and gpu.uploaded and not gpu.failed and not radar.failed and dev ~= nil and radarT.rtTex ~= nil) then return false end
@@ -1794,11 +1851,15 @@ local function drawRadarOurs()
     local sh = radar.shot
     -- картинка отстаёт на кадр; после телепорта она чужая - пусть рисует игра
     if math.abs(ox - sh.x) > sh.range * 0.25 or math.abs(oy - sh.y) > sh.range * 0.25 or math.abs(range - sh.range) > sh.range * 0.3 then return false end
-    drawRadarMask()
     if radarT.sb == nil then
         if D.CreateStateBlock(dev, 1, ppv) < 0 then return false end
         radarT.sb = ppv[0]
     end
+    if data.radarOverlay() then
+        radar.mapDrawn, radar.overlay = true, true
+        return true
+    end
+    drawRadarMask()
     vfn(radarT.sb, 4, SIG.SB_Capture)(radarT.sb)
     local ok, err = pcall(function()
         -- круг радара: точки экрана по текущему состоянию радара, текстурные координаты -
@@ -1852,7 +1913,7 @@ local function drawRadarOurs()
         D.SetTexture(dev, 0, nil)
         tss(dev, 0, 2, 3)  -- COLORARG1 TFACTOR
         tss(dev, 0, 5, 3)  -- ALPHAARG1 TFACTOR
-        drawRadarZones(c, s, range, ox, oy)
+        if not sh.zoned then drawRadarZones(c, s, range, ox, oy) end
         drawRadarRoute(c, s, range, ox, oy)
     end)
     vfn(radarT.sb, 5, SIG.SB_Apply)(radarT.sb)
@@ -1869,6 +1930,8 @@ local function applyRadarZoom()
     local range = p[0]
     if radar.lastSetRange and range == radar.lastSetRange then return end   -- игра не пересчитала - не делим повторно
     local z = settings.radarZoom or 1
+    -- рамка больше или меньше, а масштаб местности прежний: меняется охват
+    if data.radarOverlay() then z = z / settings.radarSize end
     if z ~= 1 and range > 1 and range < 100000 then
         p[0] = range / z
         radar.lastSetRange = p[0]
@@ -1884,7 +1947,7 @@ local function collectRadarIcons(list, c, s, range, ox, oy)
     local cx,cy=radarPt(0,0)
     local _,top=radarPt(0,1)
     local places, players = {}, {}
-    if radar.shot.wide and settings.wide then
+    if radar.overlay then
         radarIcons.frame={items=list,places=places,players=players,k=k,n=FRAME_COUNTER[0],cx=cx,cy=cy,rx=k*147,ry=math.abs(cy-top)}
         return
     end
@@ -1940,17 +2003,19 @@ blipsCallback = function()
         if okL and list then pcall(collectRadarIcons, list, c, s, range, ox, oy) end
     end
     drawBlipsOrig()
+    data.radarMask(false)
     if ours then
         pcall(radarIcons.restore)
-        withRadarState(function() drawRadarPin(c, s, range, ox, oy) end)
+        if not radar.overlay then withRadarState(function() drawRadarPin(c, s, range, ox, oy) end) end
     end
 end
 radarCallback = function()
-    radar.mapDrawn = false
+    radar.mapDrawn, radar.overlay = false, false
     radar.lastCall = os.clock()
     pcall(applyRadarZoom)
     local ok, drawn = pcall(drawRadarOurs)
-    if not (ok and drawn) then drawRadarMapOrig() end
+    if not (ok and drawn) then drawRadarMapOrig()
+    elseif radar.overlay then data.radarMask(true) end
 end
 end -- радар
 
@@ -1962,7 +2027,7 @@ local function installRadarHook()
         radar.status = string.format('занято другим модом (%02X %08X)', opcode, bit.band(rel, 0xFFFFFFFF))
         return
     end
-    radar.cb = ffi.cast('void(__cdecl*)(void)', radarCallback)
+    radar.cb = radar.cb or ffi.cast('void(__cdecl*)(void)', radarCallback)
     local addr = tonumber(ffi.cast('uintptr_t', radar.cb))
     radar.origRel = rel
     memory.setint32(RADAR_JMP_AT + 1, addr - (RADAR_JMP_AT + 5), true)
@@ -1970,7 +2035,7 @@ local function installRadarHook()
     -- CHud::DrawRadar заканчивается "jmp CRadar::DrawBlips" (0x58AA2D -> 0x588050)
     local BLIPS_JMP_AT, BLIPS_FN = 0x58AA2D, 0x588050
     if memory.getuint8(BLIPS_JMP_AT, true) == 0xE9 and memory.getint32(BLIPS_JMP_AT + 1, true) == BLIPS_FN - (BLIPS_JMP_AT + 5) then
-        radar.blipsCb = ffi.cast('void(__cdecl*)(void)', blipsCallback)
+        radar.blipsCb = radar.blipsCb or ffi.cast('void(__cdecl*)(void)', blipsCallback)
         radar.blipsOrigRel = BLIPS_FN - (BLIPS_JMP_AT + 5)
         memory.setint32(BLIPS_JMP_AT + 1, tonumber(ffi.cast('uintptr_t', radar.blipsCb)) - (BLIPS_JMP_AT + 5), true)
         radar.blipsHooked = true
@@ -1999,7 +2064,9 @@ local function loadSettings()
     for line in f:lines() do
         local k, v = line:match('^%s*([%w_]+)%s*=%s*(.-)%s*$')
         if k == 'radarZoom' then settings.radarZoom = math.max(0.5, math.min(2.5, tonumber(v) or 1))
-        elseif k=='wide' or k=='shadows' or k=='sunset' or k=='pools' or k=='labels' then settings[k]=(v~='false')
+        elseif k == 'radarSize' then settings.radarSize = math.max(0.6, math.min(2, tonumber(v) or 1))
+        elseif k=='map3d' or k=='radar3d' or k=='wide' or k=='shadows' or k=='sunset' or k=='pools' or k=='labels' or k=='places' or k=='placesRadar' or k=='legend' then settings[k]=(v~='false')
+        elseif k == 'hideCats' then settings.hideCats = v:gsub('[^%w_,]', '')
         elseif k == 'nightBrightness' then
             settings.nightBrightness = math.max(50, math.min(180, math.floor((tonumber(v) or 100) + .5)))
         elseif k == 'night' then settings.night = (v ~= 'false')
@@ -2017,9 +2084,11 @@ local function saveSettings()
     local f = io.open(SETTINGS_FILE, 'w')
     if not f then return end
     f:write(string.format('radarZoom=%.2f\nautopilot=%s\nautopilotKey=%d\nnight=%s\nnightBrightness=%d\n', settings.radarZoom, tostring(settings.autopilot), settings.autopilotKey, tostring(settings.night), settings.nightBrightness))
-    f:write('wide=',tostring(settings.wide),'\n')
+    f:write('map3d=',tostring(settings.map3d),'\nradar3d=',tostring(settings.radar3d),'\n')
+    f:write('wide=',tostring(settings.wide),'\nradarSize=',string.format('%.2f',settings.radarSize),'\n')
     f:write('voice=', tostring(settings.voice), '\nvoiceVolume=', string.format('%d', settings.voiceVolume), '\nvoicePack=', settings.voicePack, '\n')
     for _,opt in ipairs(data.fx) do f:write(opt[1], '=', tostring(settings[opt[1]]), '\n') end
+    for _,k in ipairs({'places','placesRadar','legend','hideCats'}) do f:write(k, '=', tostring(settings[k]), '\n') end
     f:close()
 end
 
@@ -2543,14 +2612,18 @@ end
 -- Игра сама обрабатывает ПКМ/T на своей (невидимой) карте меню: ставит или снимает свою метку
 -- в другом месте. Поэтому после клика полсекунды держим нужный результат: наша метка
 -- в нашей точке или никакой метки.
-local wpJob = 0
 local wpPrevX, wpPrevY = nil, nil   -- метка на прошлом кадре
 local function holdWaypoint(x, y)
-    wpJob = wpJob + 1
-    local job = wpJob
-    lua_thread.create(function()
-        local t0 = os.clock()
-        while os.clock() - t0 < 0.5 and job == wpJob do
+    data.hold = { x = x, y = y, t0 = os.clock() }
+    data.holdStep()
+end
+data.holdStep = function()   -- полсекунды следим, чтобы игра не вернула прежнюю метку
+    local h = data.hold
+    if not h then return end
+    if os.clock() - h.t0 >= 0.5 then data.hold = nil; return end
+    local x, y = h.x, h.y
+    do
+        do
             local ok, res, cx, cy = pcall(getTargetBlipCoordinates)
             local has = ok and res and waypointHandle() ~= 0
             if x then
@@ -2561,23 +2634,22 @@ local function holdWaypoint(x, y)
             elseif has or waypointHandle() ~= 0 then
                 killWaypoint()
             end
-            wait(0)
         end
-    end)
+    end
 end
 local function setWaypoint(x, y) holdWaypoint(x, y) end
 local function clearWaypoint() holdWaypoint(nil, nil) end
 -- В меню игры клик по странице карты ниже 388-й строки (из 448) означает "назад".
 -- Под нашей картой этой кнопки нет, поэтому граница уносится за экран.
 function data.menuBack(off)
-    local at, from, to = 0x57F5B2, 0x43C20000, 0x49742400   -- push 388.0 -> push 1000000.0
+    local at, from, to = 0x5801B2, 0x43C20000, 0x49742400   -- push 388.0 -> push 1000000.0
     if not off then from, to = to, from end
     if memory.getuint8(at - 1, true) == 0x68 and memory.getint32(at, true) == from then
         memory.setint32(at, to, true)
     end
 end
 local function menuMapActive()
-    if not isPauseMenuActive() then return false end
+    if not settings.map3d or not isPauseMenuActive() then return false end
     return memory.getint8(MENU_PAGE_ADDR, false) == MENU_MAP_PAGE
 end
 
@@ -2588,6 +2660,7 @@ end
 local function wholePpm(cw, ch) return math.min(cw, ch) / 6300 end
 
 local function centerOn(x, y, z)
+    data.poi.fly = nil
     view.x, view.y = x, y
     view.z = z or groundZ(x, y)
 end
@@ -2597,6 +2670,7 @@ local function handleInput(io, p, hovered, active, cx0, cy0, cw, ch)
     local dt = math.min(io.DeltaTime, 0.1)
     local shift = isKeyDown(vk.VK_SHIFT)
     local cs, sn, ct, st = projector(view)
+    data.poi.flyStep(hovered and io.MouseWheel ~= 0 or active and imgui.IsMouseDown(0))
     if active and imgui.IsMouseDown(0) then
         local d = io.MouseDelta
         if shift then
@@ -2609,6 +2683,14 @@ local function handleInput(io, p, hovered, active, cx0, cy0, cw, ch)
             view.y = view.y - drx * sn + dry * cs
         end
     end
+    -- щелчок без движения мыши: выбрать значок под курсором
+    if hovered and imgui.IsMouseClicked(0) and settings.places then
+        data.poi.press = { io.MousePos.x, io.MousePos.y, os.clock() }
+    elseif data.poi.press and not imgui.IsMouseDown(0) then
+        local q = data.poi.press
+        data.poi.press = nil
+        if math.abs(io.MousePos.x - q[1]) + math.abs(io.MousePos.y - q[2]) < 5 and os.clock() - q[3] < 0.5 then data.poi.clickMap(q[1], q[2]) end
+    end
     if hovered and io.MouseWheel ~= 0 then
         -- зум вокруг курсора: точка под курсором остаётся на месте
         local mx, my = io.MousePos.x - cx0, io.MousePos.y - cy0
@@ -2620,7 +2702,8 @@ local function handleInput(io, p, hovered, active, cx0, cy0, cw, ch)
         view.x = gx - (rx * cs + ry * sn)
         view.y = gy - (-rx * sn + ry * cs)
     end
-    local tPressed = keyPressed(vk.VK_T)
+    local typing = data.poi.typing   -- пишется название метки: клавиши карты не работают
+    local tPressed = not typing and keyPressed(vk.VK_T)
     local clicked = hovered and (imgui.IsMouseClicked(1) or tPressed) and p.valid
     -- ПКМ на своей карте меню игра обрабатывает сама: есть метка - снимает, нет - ставит свою.
     -- Иногда она успевает раньше нас, поэтому решение принимается по метке на прошлом кадре
@@ -2638,28 +2721,31 @@ local function handleInput(io, p, hovered, active, cx0, cy0, cw, ch)
                 sx, sy, mx, my, tostring(hit), bit.band(waypointHandle(), 0xFFFFFFFF)))
             if hit then
                 clearWaypoint()
-                lua_thread.create(function()
-                    wait(600)
-                    print(string.format('[SA 3D Map] after clear: handle %08X, still has waypoint %s',
-                        bit.band(waypointHandle(), 0xFFFFFFFF), tostring(waypointPos() ~= nil)))
-                end)
                 return
             end
         end
         local gx, gy = canvasToGround(p, mx, my)
         setWaypoint(gx, gy)
     end
+    if typing then return end
+    if keyPressed(vk.VK_M) then   -- своя метка под курсором
+        if hovered and p.valid then data.poi.newMine(canvasToGround(p, io.MousePos.x - cx0, io.MousePos.y - cy0))
+        elseif settings.legend then data.poi.newMine(view.x, view.y) end
+    end
+    data.poi.keys()
     if isKeyDown(vk.VK_Q) then view.yaw = view.yaw - 60 * dt end
     if isKeyDown(vk.VK_E) then view.yaw = view.yaw + 60 * dt end
     if isKeyDown(vk.VK_W) then view.tilt = math.min(90, view.tilt + 40 * dt) end
     if isKeyDown(vk.VK_S) then view.tilt = math.max(20, view.tilt - 40 * dt) end
     local pan = 600 * dt / view.ppm
     local mvx, mvy = 0, 0
+    if settings.legend then pan = 0 end   -- стрелки заняты списком мест
     if isKeyDown(vk.VK_LEFT) then mvx = mvx - pan end
     if isKeyDown(vk.VK_RIGHT) then mvx = mvx + pan end
     if isKeyDown(vk.VK_UP) then mvy = mvy + pan end
     if isKeyDown(vk.VK_DOWN) then mvy = mvy - pan end
     if mvx ~= 0 or mvy ~= 0 then
+        data.poi.fly = nil
         view.x = view.x + mvx * cs + mvy * sn
         view.y = view.y - mvx * sn + mvy * cs
     end
@@ -2837,12 +2923,14 @@ local function syncZones()
     if not ok then status='events only' end
     local key=status..' '..tostring(count or '-')
     if data.zoneStatus~=key or (changes and changes>0 and os.clock()>=(data.zoneLogAt or 0)) then
-        print('1.0 zones '..key..' updates='..tostring(changes or 0))
+        print('1.1 zones '..key..' updates='..tostring(changes or 0))
         data.zoneStatus, data.zoneLogAt=key,os.clock()+10
     end
 end
 
 local function hookZoneEvents()
+    if data.eventsHooked then return end
+    data.eventsHooked = true
     local ok, ev = pcall(require, 'samp.events')
     if not ok or not ev then return end
     local prevCreate, prevDestroy, prevFlash, prevStop = ev.onCreateGangZone, ev.onGangZoneDestroy, ev.onGangZoneFlash, ev.onGangZoneStopFlash
@@ -2922,6 +3010,580 @@ local BLIPS = ffi.cast('S3D_BLIP*', 0xBA86F0)
 -- CRadar::GetRadarTraceColour(colour, bright, friendly) -> 0xRRGGBBAA; так же цвет считает стандартная карта
 local traceColour = ffi.cast('uint32_t(__cdecl*)(uint32_t, uint8_t, uint8_t)', 0x584770)
 
+-------------------------------------------------------------------------------
+-- Места: списки по серверам (resource\sa3dmap\places\<сервер>.txt), новые места с сервера
+-- и свои метки (<сервер>_user.txt)
+-------------------------------------------------------------------------------
+data.poi = { list = {}, hidden = {}, gone = {}, names = {}, live = {}, liveVer = 0, ver = 0, title = '', mineIcons = { 'flag', 'house', 'star', '$', 'heart', 'car' },
+    mineColors = { { 236, 88, 118 }, { 240, 150, 50 }, { 60, 185, 90 }, { 60, 140, 240 }, { 165, 90, 220 }, { 110, 118, 135 } } }
+;(function()
+local PL = data.poi
+local DIR = getWorkingDirectory() .. '\\resource\\sa3dmap\\places\\'
+-- id, название в списке, значок, цвет, радиус "это то же самое место" (м), название одного места
+PL.cats = {
+    { 'mine', 'Мои метки', 'flag', { 236, 88, 118 }, 0, 'Метка' },
+    { 'hospital', 'Больницы', 'plus', { 230, 70, 80 }, 90, 'Больница' },
+    { 'police', 'Полиция', 'star', { 50, 95, 210 }, 90, 'Полиция' },
+    { 'gov', 'Мэрия и суд', 'flag', { 60, 120, 225 }, 60, 'Мэрия' },
+    { 'bank', 'Банки', '$', { 70, 160, 80 }, 60, 'Банк' },
+    { 'shop', 'Магазины 24/7', 'cart', { 60, 160, 110 }, 25, 'Магазин' },
+    { 'gas', 'Заправки', 'pump', { 215, 120, 35 }, 60, 'Заправка' },
+    { 'food', 'Закусочные', 'burger', { 240, 150, 50 }, 20, 'Закусочная' },
+    { 'kiosk', 'Уличная еда', 'food', { 205, 140, 70 }, 12, 'Ларёк' },
+    { 'bar', 'Бары и клубы', 'cocktail', { 165, 90, 220 }, 25, 'Бар' },
+    { 'gun', 'Оружейные', 'gun', { 205, 95, 60 }, 25, 'Оружейный магазин' },
+    { 'clothes', 'Магазины одежды', 'shirt', { 150, 100, 225 }, 25, 'Магазин одежды' },
+    { 'acc', 'Аксессуары', 'bag', { 200, 90, 170 }, 20, 'Магазин аксессуаров' },
+    { 'barber', 'Салоны красоты', 'scissors', { 190, 90, 200 }, 25, 'Салон красоты' },
+    { 'gym', 'Спортзалы', 'dumbbell', { 130, 110, 220 }, 25, 'Спортзал' },
+    { 'hotel', 'Отели', 'bed', { 70, 130, 200 }, 35, 'Отель' },
+    { 'car', 'Автосалоны', 'car', { 40, 150, 175 }, 50, 'Автосалон' },
+    { 'rent', 'Аренда транспорта', 'wheel', { 40, 165, 165 }, 30, 'Аренда транспорта' },
+    { 'sto', 'Автосервисы', 'wrench', { 40, 165, 165 }, 30, 'Автосервис' },
+    { 'school', 'Автошколы', 'wheel', { 60, 120, 225 }, 60, 'Автошкола' },
+    { 'fire', 'Пожарные', 'fire', { 220, 80, 50 }, 60, 'Пожарная часть' },
+    { 'casino', 'Казино', '$', { 200, 160, 40 }, 60, 'Казино' },
+    { 'atm', 'Банкоматы', '$', { 90, 150, 110 }, 8, 'Банкомат' },
+    { 'graf', 'Граффити', 'spray', { 40, 165, 165 }, 25, 'Граффити' },
+    { 'houseG', 'Свободные дома', 'house', { 60, 185, 90 }, 2, 'Дом (свободен)' },
+    { 'houseR', 'Занятые дома', 'house', { 225, 70, 70 }, 2, 'Дом (занят)' },
+    { 'save', 'Дискеты', 'save', { 60, 120, 225 }, 5, 'Дискета' },
+    { 'impound', 'Штрафстоянки', 'lock', { 40, 165, 165 }, 30, 'Штрафстоянка' },
+    { 'truck', 'Дальнобойщики', 'truck', { 40, 165, 165 }, 30, 'Дальнобойщики' },
+    { 'air', 'Аэропорты', 'plane', { 60, 120, 225 }, 60, 'Аэропорт' },
+    { 'boat', 'Водный транспорт', 'anchor', { 40, 165, 165 }, 30, 'Лодки' },
+    { 'place', 'Важные места', 'star', { 150, 110, 215 }, 20, 'Важное место' },
+    { 'army', 'Армия', 'star', { 95, 125, 70 }, 60, 'Армия' },
+    { 'news', 'Новости', 'note', { 215, 95, 150 }, 40, 'Новости' },
+    { 'market', 'Рынки', 'bag', { 215, 140, 50 }, 30, 'Рынок' },
+    { 'clean', 'Клининг', 'spray', { 80, 160, 205 }, 15, 'Клининг' },
+    { 'bus', 'Автобусы', 'wheel', { 70, 140, 205 }, 20, 'Автовокзал' },
+    { 'taxi', 'Такси', 'car', { 215, 165, 30 }, 20, 'Такси' },
+    { 'mech', 'Механики', 'wrench', { 130, 135, 150 }, 20, 'Механики' },
+    { 'deliv', 'Развозчики', 'bag', { 170, 125, 80 }, 20, 'Развозчик' },
+    { 'job', 'Другие работы', 'brief', { 100, 140, 95 }, 20, 'Работа' },
+    { 'crime', 'Криминал', 'lock', { 170, 60, 60 }, 20, 'Криминал' },
+    { 'mafia', 'Мафии', 'gun', { 110, 80, 95 }, 40, 'Мафия' },
+    { 'biker', 'Байкеры', 'wheel', { 145, 85, 55 }, 40, 'Байкеры' },
+    { 'fun', 'Развлечения', 'heart', { 225, 85, 125 }, 20, 'Развлечение' },
+    { 'quest', 'Квесты', '?', { 215, 165, 30 }, 5, 'Квест' },
+    { 'fish', 'Рыбалка', 'anchor', { 60, 125, 200 }, 15, 'Рыбалка' },
+    { 'flag', 'Флаги', 'flag', { 125, 125, 145 }, 5, 'Флаг' },
+    { 'enemy', 'Опасность', '!', { 230, 70, 80 }, 5, 'Опасность' },
+    { 'gang', 'Банды', 'flag', { 170, 80, 220 }, 5, 'Банда' },
+    { 'biz', 'Другие бизнесы', 'brief', { 120, 125, 145 }, 20, 'Бизнес' },
+    { 'unknown', 'Неизвестные', '?', { 125, 125, 145 }, 5, 'Неизвестная метка' },
+}
+-- виды, спрятанные на сервере с самого начала: щелчок по значку в списке их возвращает
+local HIDE_AT = { evolve = { truck = true } }
+-- группы в списке и порядок видов в них; остальное, в том числе виды с сервера, - в последней
+local GROUPS = {
+    { '', 'mine' },
+    { 'ГОРОД', 'hospital', 'police', 'gov', 'army', 'news', 'bank', 'atm', 'school', 'fire', 'air', 'hotel', 'gym', 'place' },
+    { 'БИЗНЕСЫ', 'shop', 'gas', 'food', 'kiosk', 'bar', 'gun', 'clothes', 'acc', 'barber', 'market', 'clean', 'biz' },
+    { 'ТРАНСПОРТ', 'car', 'rent', 'sto', 'boat', 'impound' },
+    { 'РАБОТА', 'bus', 'taxi', 'mech', 'deliv', 'truck', 'job', 'crime' },
+    { 'ОРГАНИЗАЦИИ', 'gang', 'mafia', 'biker' },
+    { 'ОТДЫХ', 'casino', 'fun', 'quest', 'fish' },
+    { 'ПРОЧЕЕ', 'graf', 'houseG', 'houseR', 'save', 'flag', 'enemy', 'unknown' },
+}
+local groupOf, place = {}, {}
+for g, t in ipairs(GROUPS) do for k = 2, #t do groupOf[t[k]] = t[1]; place[t[k]] = g * 100 + k end end
+table.sort(PL.cats, function(a, b) return place[a[1]] < place[b[1]] end)
+function PL.groupOf(id) return groupOf[id] or 'ПРОЧЕЕ' end
+PL.cat = {}
+for _, c in ipairs(PL.cats) do PL.cat[c[1]] = { id = c[1], title = c[2], glyph = c[3], rgb = c[4], radius = c[5], one = c[6] } end
+
+-- серверы: что искать в названии, файл, подпись
+local SERVERS = {
+    { 'evolve', 'evolve', 'Evolve RP' }, { 'arizona', 'arizona', 'Arizona RP' },
+    { 'advance', 'advance', 'Advance RP' }, { 'samp[%-_ ]?rp', 'samprp', 'Samp-RP' },
+}
+function PL.serverKey(name, addr)
+    name = tostring(name or '')
+    local low = name:lower()
+    for _, s in ipairs(SERVERS) do if low:find(s[1]) then return s[2], s[3] end end
+    if not addr or addr == '' then return nil end
+    return 'server_' .. addr:gsub('[^%w]', '_'), 'Этот сервер'
+end
+
+local function lower(s)
+    s = s:lower():gsub('\208([\144-\159])', function(c) return '\208' .. string.char(c:byte() + 32) end)
+    s = s:gsub('\208([\160-\175])', function(c) return '\209' .. string.char(c:byte() - 32) end)
+    return (s:gsub('\208\129', '\209\145'))
+end
+PL.lower = lower
+-- текст сервера (CP1251) -> UTF-8
+function PL.utf8(s)
+    return (s:gsub('[\128-\255]', function(ch)
+        local b, u = ch:byte()
+        if b >= 0xC0 then u = b - 0xC0 + 0x410 elseif b == 0xA8 then u = 0x401 elseif b == 0xB8 then u = 0x451
+        elseif b == 0xB9 then return '№' else return ' ' end
+        return string.char(0xC0 + math.floor(u / 64), 0x80 + u % 64)
+    end))
+end
+local function cut(s, n)   -- не больше n букв, не разрезая букву пополам
+    local i, k = 1, 0
+    while i <= #s do
+        local b = s:byte(i)
+        k = k + 1
+        if k > n then return s:sub(1, i - 1) end
+        i = i + (b < 128 and 1 or b < 224 and 2 or b < 240 and 3 or 4)
+    end
+    return s
+end
+PL.cut = cut
+-- «№19. Продуктовый магазин» -> «Продуктовый магазин»: номер бизнеса в названии не нужен
+function PL.noNumber(s)
+    local t = s:gsub('^%s*\226\132\150%s*%d+%s*[%.%):]*%s*', '')
+    return t:find('[%a\128-\255]') and t or s
+end
+
+local SKIP_TEXT = { ' дом ', ' дома ', ' квартир', ' гараж', ' подъезд', ' трейлер', ' лавка ', ' граффити ' }
+local RULES = {
+    { 'hospital', ' больниц', ' госпитал', ' медцентр', ' медицинский центр', ' hospital' },
+    { 'police', ' полиц', ' лспд ', ' сфпд ', ' лвпд ', ' lspd ', ' sfpd ', ' lvpd ', ' rcpd ', ' фбр ', ' fbi ', ' police ' },
+    { 'fire', ' пожарн' },
+    { 'atm', ' банкомат', ' atm ' },
+    { 'bank', ' банк ', ' bank ' },
+    { 'school', ' автошкол' },
+    { 'gov', ' мэрия ', ' мэрии ', ' правительств', ' здание суда ' },
+    { 'gas', ' азс ', ' заправ', ' автозаправ', ' gas ', ' petrol ' },
+    { 'car', ' автосалон' },
+    { 'rent', ' аренда транспорт', ' аренда авто', ' аренда скутер', ' аренда мото', ' прокат ', ' каршеринг' },
+    { 'sto', ' автомастер', ' сто ', ' тюнинг', ' автосервис', ' tuning ' },
+    { 'gun', ' аммун', ' амуниц', ' оружейн', ' магазин оружия ', ' ammu', ' gun shop ' },
+    { 'clothes', ' одежд', ' binco ', ' suburban ', ' sub urban ', ' victim ', ' prolaps ', ' didier ' },
+    { 'acc', ' аксессуар' },
+    { 'hotel', ' отель ', ' гостиниц', ' мотель ', ' hotel ', ' motel ' },
+    { 'kiosk', ' ларек ', ' ларёк ', ' уличной едой ' },
+    { 'food', ' закусочн', ' пиццер', ' pizza ', ' burger ', ' cluck', ' кафе ', ' ресторан', ' столовая ' },
+    { 'gym', ' спортзал', ' тренажерный ', ' тренажёрный ', ' gym ' },
+    { 'barber', ' парикмахер', ' барбершоп', ' салон красоты ', ' тату ' },
+    { 'casino', ' казино ', ' casino ' },
+    { 'bar', ' бар ', ' клуб ', ' стриптиз', ' паб ', ' таверна ', ' bar ', ' club ' },
+    { 'shop', ' 24/7 ', ' 24-7 ', ' супермаркет', ' минимаркет', ' мини маркет', ' продуктов', ' магазин ' },
+    { 'biz', ' бизнес ', ' предприятие ' },
+}
+-- строки с именами людей, ценами и подсказками в название не идут
+local NOT_NAME = { 'владел', 'owner', 'хозя', 'арендатор', 'директор', 'замест', 'лидер', 'мафи', 'цена', 'стоим', 'налог', 'вход', 'закрыт', 'открыт',
+    'нажм', 'введ', 'использ', 'чтобы', 'продук', 'товар', 'прода', 'купить', 'баланс', 'касс', '%$', 'руб', 'клавиш', '^%s*/' }
+-- текст с сервера (уже UTF-8) -> категория, название; nil - это не место
+function PL.classify(text)
+    if #text > 600 then return nil end
+    text = text:gsub('{%x%x%x%x%x%x}', ''):gsub('[\r\t]', ' ')
+    local flat = ' ' .. lower(text):gsub('[^%w\128-\255/]', ' '):gsub('%s+', ' ') .. ' '
+    for _, w in ipairs(SKIP_TEXT) do if flat:find(w, 1, true) then return nil end end
+    local cat
+    for _, r in ipairs(RULES) do
+        for k = 2, #r do if flat:find(r[k], 1, true) then cat = r[1]; break end end
+        if cat then break end
+    end
+    if not cat then return nil end
+    local best
+    for line in text:gmatch('[^\n]+') do
+        local low = lower(line)
+        local v = low:find('назван', 1, true) and line:match(':%s*(.+)$') or nil
+        local named = v ~= nil
+        v = (v or line):gsub('^[%s%[%]%-|*:]+', ''):gsub('[%s%[%]%-|*:]+$', '')
+        local bad = #v < 3 or v:find('%a+_%a+') or not v:find('[%a\128-\255]')
+        if not bad then for _, w in ipairs(NOT_NAME) do if low:find(w) then bad = true; break end end end
+        if not bad and (named or not best) then best = v; if named then break end end
+    end
+    return cat, best and cut(best, 40) or PL.cat[cat].one
+end
+
+local function make(cat, name, x, y, z, src)
+    local c = PL.cat[cat]
+    return { cat = cat, name = name, x = x, y = y, z = z, rgb = c.rgb, glyph = c.glyph, short = true, src = src }
+end
+PL.all, PL.recheck, PL.notes = 0, {}, {}
+local function changed(cat)
+    PL.ver = PL.ver + 1
+    if type(cat) == 'string' then PL.recheck[cat] = true; PL.learnAt = os.clock() else PL.all = PL.all + 1 end
+    PL.dirty = PL.dirty or os.clock()
+end
+local function isHidden(cat, x, y)
+    for _, h in ipairs(PL.hidden) do
+        if h.cat == cat and not h.icon and (h.x - x) ^ 2 + (h.y - y) ^ 2 < 900 then return true end
+    end
+end
+
+-- место, увиденное на сервере. Уже известное уточняет своё положение, новое добавляется в список
+function PL.learn(cat, name, x, y, z, named)
+    local c = PL.cat[cat]
+    if not c or cat == 'mine' or isHidden(cat, x, y) then return nil end
+    local best, bestD
+    for _, p in ipairs(PL.list) do
+        if p.cat == cat then
+            local d = math.sqrt((p.x - x) ^ 2 + (p.y - y) ^ 2)
+            local r = (p.src == 'base' and not p.fixed) and math.max(40, c.radius) or c.radius
+            if d < r and (not best or d < bestD) then best, bestD = p, d end
+        end
+    end
+    if best then
+        if named then best.name, best.named = name, true end
+        if best.src == 'base' and not best.fixed then
+            best.fixed = true
+            if bestD > 3 then best.x, best.y, best.z, best.moved = x, y, z, true; changed(cat) end
+        elseif best.src == 'new' and not best.named and name ~= c.one and name ~= best.name and (best.name == c.one or bestD < 2) then
+            best.name = name; changed(cat)
+        end
+        return best
+    end
+    local p = make(cat, name, x, y, z, 'new')
+    p.named = named
+    PL.list[#PL.list + 1] = p
+    changed(cat)
+    return p
+end
+
+-- вид, которого нет в общем списке: раздел меню этого сервера
+local DYN = { { 90, 140, 200 }, { 200, 120, 90 }, { 110, 160, 90 }, { 170, 110, 190 }, { 90, 165, 160 }, { 190, 150, 70 } }
+function PL.addCat(title)
+    title = cut(title, 22)
+    local low, h = lower(title), 7
+    for _, c in ipairs(PL.cats) do if lower(c[2]) == low and c[1] ~= 'mine' then return c[1] end end
+    for i = 1, #low do h = (h * 31 + low:byte(i)) % 1000003 end
+    local id = 'g' .. h
+    if not PL.cat[id] then
+        local rgb = DYN[h % #DYN + 1]
+        table.insert(PL.cats, #PL.cats, { id, title, 'brief', rgb, 20, title })
+        PL.cat[id] = { id = id, title = title, glyph = 'brief', rgb = rgb, radius = 20, one = title, dyn = true }
+        changed()
+    end
+    return id
+end
+-- место, собранное раньше из меню сервера: точка известна точно
+function PL.addGps(cat, name, x, y, z, named)
+    local c = PL.cat[cat]
+    if not c or isHidden(cat, x, y) then return nil end
+    local best, bestD
+    for i, p in ipairs(PL.list) do
+        if p.cat == cat and p.src ~= 'mine' then
+            local d = math.sqrt((p.x - x) ^ 2 + (p.y - y) ^ 2)
+            if p.gps then
+                if d < 12 then return p end
+            else
+                local r = p.src == 'base' and math.max(40, c.radius) or c.radius
+                if d < r and (not best or d < bestD) then best, bestD = i, d end
+            end
+        end
+    end
+    local old = best and table.remove(PL.list, best)
+    local p = make(cat, old and old.named and old.name or name, x, y, z, 'new')
+    p.gps, p.named = true, named or old and old.named or nil
+    PL.list[#PL.list + 1] = p
+    if old and PL.sel == old then PL.sel = p end
+    changed(cat)
+    return p
+end
+PL.dir = DIR
+
+local function rows(path)
+    local f = io.open(path, 'r')
+    local t = {}
+    if not f then return t, false end
+    for line in f:lines() do
+        line = line:gsub('^\239\187\191', ''):gsub('\r$', '')
+        if line ~= '' and line:sub(1, 1) ~= '#' then
+            local r = {}
+            for v in (line .. '\t'):gmatch('(.-)\t') do r[#r + 1] = v end
+            t[#t + 1] = r
+        end
+    end
+    f:close()
+    return t, true
+end
+
+function PL.save()
+    PL.dirty = nil
+    if not PL.key then return false end
+    local out = { '# свои метки, места, найденные на сервере, и скрытые места', 'ver\t3' }
+    if PL.full then out[#out + 1] = 'full' end   -- здесь полный список сервера, файл из архива не читается
+    local used = {}
+    for _, p in ipairs(PL.list) do used[p.cat] = true end
+    for _, h in ipairs(PL.hidden) do used[h.cat] = true end
+    for _, c in ipairs(PL.cats) do if PL.cat[c[1]].dyn and used[c[1]] then out[#out + 1] = 'cat\t' .. c[1] .. '\t' .. c[2] end end
+    for _, p in ipairs(PL.list) do
+        if p.src == 'mine' then
+            out[#out + 1] = table.concat({ 'mine', p.icon, p.color, p.name, string.format('%.1f\t%.1f', p.x, p.y) }, '\t')
+        elseif p.src == 'new' or p.moved or p.named then
+            out[#out + 1] = table.concat({ 'new', p.cat, p.name, string.format('%.1f\t%.1f\t%.1f', p.x, p.y, p.z or 0), (p.named and 'named' or '') .. (p.gps and 'gps' or '') }, '\t')
+        end
+    end
+    for _, h in ipairs(PL.gone) do out[#out + 1] = string.format('gone\t%s\t%.1f\t%.1f', h.cat, h.x, h.y) end
+    for _, h in ipairs(PL.hidden) do out[#out + 1] = string.format('hide\t%s\t%.1f\t%.1f%s', h.cat, h.x, h.y, h.icon and '\ticon' or '') end
+    for _, a in ipairs(PL.names) do out[#out + 1] = string.format('name\t%s\t%.1f\t%.1f', a.name, a.x, a.y) end
+    if createDirectory and not (doesDirectoryExist and doesDirectoryExist(DIR)) then pcall(createDirectory, DIR) end
+    local f = io.open(DIR .. PL.key .. '_user.txt', 'w')
+    if not f then return false end
+    f:write(table.concat(out, '\n'), '\n')
+    f:close()
+    return true
+end
+
+function PL.style(p)
+    p.icon = math.max(1, math.min(#PL.mineIcons, math.floor(tonumber(p.icon) or 1)))
+    p.color = math.max(1, math.min(#PL.mineColors, math.floor(tonumber(p.color) or 1)))
+    p.glyph, p.rgb = PL.mineIcons[p.icon], PL.mineColors[p.color]
+end
+
+function PL.load(key, title)
+    if PL.dirty then PL.save() end
+    PL.key, PL.title = key, title or ''
+    PL.list, PL.hidden, PL.gone, PL.sel, PL.dirty = {}, {}, {}, nil, nil
+    for i = #PL.cats, 1, -1 do   -- виды другого сервера
+        local id = PL.cats[i][1]
+        if PL.cat[id].dyn then table.remove(PL.cats, i); PL.cat[id] = nil; if PL.kind == id then PL.kind = nil end end
+    end
+    local user = rows(DIR .. key .. '_user.txt')
+    PL.names = {}
+    for i = #user, 1, -1 do   -- личное имущество местом не считается
+        local r = user[i]
+        if r[1] == 'cat' and lower(r[3] or ''):find('имуществ', 1, true) then
+            for k = #user, 1, -1 do if user[k][1] == 'new' and user[k][2] == r[2] then user[k] = { '' } end end
+            user[i] = { '' }
+        end
+    end
+    PL.cat.graf.title = key == 'evolve' and 'Граффити' or 'Покраска'
+    PL.cat.graf.one = PL.cat.graf.title
+    local old, first, hasGps = #user > 0, #user > 0, false
+    for _, r in ipairs(user) do
+        if r[1] == 'ver' then first = false; if (tonumber(r[2]) or 0) >= 3 then old = false end end
+        if r[1] == 'full' or old and r[1] == 'new' and (r[7] or ''):find('gps', 1, true) then hasGps = true end
+    end
+    PL.full = hasGps
+    for _, r in ipairs(user) do if r[1] == 'cat' and r[3] then PL.addCat(r[3]) end end
+    if key == 'evolve' and first then   -- раньше граффити по ошибке записывались как автосервисы
+        for _, r in ipairs(user) do
+            if r[1] == 'new' and r[2] == 'sto' and r[3] == 'Автосервис' then r[2], r[3] = 'graf', 'Граффити'
+            elseif r[1] == 'hide' and r[2] == 'sto' then r[2] = 'graf' end
+        end
+    end
+    for _, r in ipairs(user) do
+        local x, y = tonumber(r[3]), tonumber(r[4])
+        if r[1] == 'hide' and PL.cat[r[2]] and x and y then PL.hidden[#PL.hidden + 1] = { cat = r[2], x = x, y = y, icon = r[5] == 'icon' } end
+        if r[1] == 'name' and x and y then PL.names[#PL.names + 1] = { name = r[2], x = x, y = y } end
+        if r[1] == 'gone' and PL.cat[r[2]] and x and y then PL.gone[#PL.gone + 1] = { cat = r[2], x = x, y = y } end
+    end
+    local function isGone(cat, x, y)
+        for _, h in ipairs(PL.gone) do if h.cat == cat and math.abs(h.x - x) < 1 and math.abs(h.y - y) < 1 then return true end end
+    end
+    local n, renumbered = 0, false
+    -- собранное на самом сервере полнее и новее списка из архива
+    for _, r in ipairs(hasGps and {} or rows(DIR .. key .. '.txt')) do
+        if r[1] == 'cat' and r[3] then PL.addCat(r[3]) end
+        local x, y = tonumber(r[3]), tonumber(r[4])
+        if PL.cat[r[1]] and r[1] ~= 'mine' and x and y and not isHidden(r[1], x, y) and not isGone(r[1], x, y) then
+            local p = make(r[1], r[2], x, y, nil, 'base')
+            p.x0, p.y0 = x, y
+            PL.list[#PL.list + 1] = p
+            n = n + 1
+        end
+    end
+    for _, r in ipairs(user) do
+        if r[1] == 'mine' then
+            local x, y = tonumber(r[5]), tonumber(r[6])
+            if x and y then
+                local p = make('mine', r[4], x, y, nil, 'mine')
+                p.icon, p.color = r[2], r[3]
+                PL.style(p)
+                PL.list[#PL.list + 1] = p
+            end
+        elseif r[1] == 'new' then
+            local x, y, z = tonumber(r[4]), tonumber(r[5]), tonumber(r[6])
+            local fl = r[7] or ''
+            local named = fl:find('named', 1, true) and true or nil
+            if not named then
+                local t = PL.noNumber(r[3])
+                if t ~= r[3] then r[3], renumbered = t, true end
+            end
+            if x and y and fl:find('gps', 1, true) then PL.addGps(r[2], r[3], x, y, z, named)
+            elseif x and y then PL.learn(r[2], r[3], x, y, z ~= 0 and z or nil, named) end
+        end
+    end
+    PL.all = PL.all + 1
+    PL.ver, PL.dirty = PL.ver + 1, (old or renumbered) and os.clock() or nil
+    print(string.format('[SA 3D Map] places: %s, %d from the list, %d total, %d hidden', key, n, #PL.list, #PL.hidden))
+end
+
+function PL.addMine(x, y)
+    if not PL.key then PL.key, PL.title = 'offline', 'Без сервера' end
+    local n = 1
+    for _, p in ipairs(PL.list) do if p.src == 'mine' then n = n + 1 end end
+    local p = make('mine', 'Метка ' .. n, x, y, nil, 'mine')
+    p.icon, p.color = 1, 1
+    PL.style(p)
+    PL.list[#PL.list + 1] = p
+    changed()
+    return p
+end
+-- удалить: место вернётся, когда скрипт снова увидит его на сервере. hide: не показывать больше
+function PL.remove(p, hide)
+    if p.live then   -- значок сервера: он приходит снова и снова, поэтому запоминается как скрытый
+        PL.hidden[#PL.hidden + 1] = { cat = p.cat, x = p.x, y = p.y, icon = true }
+        changed()
+        return
+    end
+    for i, q in ipairs(PL.list) do if q == p then table.remove(PL.list, i); break end end
+    if p.src == 'base' and not hide then PL.gone[#PL.gone + 1] = { cat = p.cat, x = p.x0, y = p.y0 } end
+    if p.src ~= 'mine' and hide then PL.hidden[#PL.hidden + 1] = { cat = p.cat, x = p.x, y = p.y } end
+    changed()
+end
+function PL.unhide()
+    PL.hidden, PL.gone, PL.full = {}, {}, false   -- список сервера из архива читается заново
+    PL.save()
+    if PL.key then PL.load(PL.key, PL.title) end
+end
+PL.touch = changed
+-- название от пользователя; пустое возвращает прежнее
+function PL.rename(p, name)
+    if p.live then
+        for i = #PL.names, 1, -1 do
+            local a = PL.names[i]
+            if math.abs(a.x - p.x) < 1 and math.abs(a.y - p.y) < 1 then table.remove(PL.names, i) end
+        end
+        if name ~= '' and name ~= p.own then PL.names[#PL.names + 1] = { name = name, x = p.x, y = p.y } end
+        p.name = name ~= '' and name or p.own
+    else
+        p.own = p.own or p.name
+        p.name = name ~= '' and name or PL.cat[p.cat].one
+        if p.src ~= 'mine' then p.named = name ~= '' or nil end
+    end
+    PL.dirty = os.clock()
+end
+
+-- вид спрятан на карте. Для вида, спрятанного на сервере изначально, запись означает обратное
+local function hideKey(cat)
+    local def = HIDE_AT[PL.key] and HIDE_AT[PL.key][cat]
+    return def and (cat .. '_' .. PL.key) or cat, def or false
+end
+function PL.hides(cat)
+    local key, def = hideKey(cat)
+    return ((',' .. settings.hideCats .. ','):find(',' .. key .. ',', 1, true) ~= nil) ~= def
+end
+function PL.toggleCat(cat)
+    local key = hideKey(cat)
+    local t, was = {}, false
+    for v in settings.hideCats:gmatch('[%w_]+') do if v == key then was = true else t[#t + 1] = v end end
+    if not was then t[#t + 1] = key end
+    settings.hideCats = table.concat(t, ',')
+    PL.ver, PL.all = PL.ver + 1, PL.all + 1
+end
+
+-- значок сервера: убран пользователем или на этом месте уже есть запомненное место того же вида
+local function checkIcon(b)
+    b.own = PL.cat[b.cat].one
+    b.name, b.drop = b.own, false
+    for _, a in ipairs(PL.names) do
+        if math.abs(a.x - b.x) < 1 and math.abs(a.y - b.y) < 1 then b.name = a.name end
+    end
+    for _, h in ipairs(PL.hidden) do
+        local r = h.icon and 4 or 900
+        if h.cat == b.cat and (h.x - b.x) ^ 2 + (h.y - b.y) ^ 2 < r then b.drop = true; return end
+    end
+    if settings.places then
+        local r = math.max(3, PL.cat[b.cat].radius) ^ 2
+        for _, p in ipairs(PL.list) do
+            if p.cat == b.cat and (p.x - b.x) ^ 2 + (p.y - b.y) ^ 2 < r then b.drop = true; return end
+        end
+    end
+end
+
+-- значки сервера и места. px, py, range - только рядом (для радара)
+function PL.merge(list, px, py, range)
+    if not px then PL.hits = nil end   -- значки для щелчков карта запишет заново; когда все скрыты, их нет
+    local fresh = next(PL.recheck) and PL.recheck or nil
+    if PL.hideVer ~= PL.all or PL.hideSet ~= settings.hideCats or PL.hidePlaces ~= settings.places then
+        PL.hideVer, PL.hideSet, PL.hidePlaces = PL.all, settings.hideCats, settings.places
+        PL.check = (PL.check or 0) + 1
+        PL.hide = {}
+        for _, c in ipairs(PL.cats) do PL.hide[c[1]] = PL.hides(c[1]) end
+    end
+    local out, n, live, sig = {}, 0, {}, 0
+    for _, b in ipairs(list) do
+        if not b.live then n = n + 1; out[n] = b
+        else
+            if b.check ~= PL.check or fresh and fresh[b.cat] or b.cx ~= b.x or b.cy ~= b.y then
+                b.check, b.cx, b.cy = PL.check, b.x, b.y
+                checkIcon(b)
+            end
+            if not b.drop then
+                live[#live + 1] = b
+                sig = sig + b.slot * 131 + b.sprite * 17 + math.floor(b.x) + math.floor(b.y) * 3
+                if not PL.hide[b.cat] then n = n + 1; out[n] = b end
+            end
+        end
+    end
+    if fresh then PL.recheck = {} end
+    if not px then
+        PL.live = live
+        sig = sig + #live * 1000003
+        if sig ~= PL.liveSig then PL.liveSig, PL.liveVer = sig, PL.liveVer + 1 end
+    end
+    if px and not settings.placesRadar or not settings.places then return out end
+    for _, p in ipairs(PL.list) do
+        if not PL.hide[p.cat] and (not px or (math.abs(p.x - px) < range and math.abs(p.y - py) < range)) then
+            n = n + 1
+            out[n] = p
+        end
+    end
+    return out
+end
+-- точное время частей скрипта, мс
+pcall(ffi.cdef, 'int __stdcall QueryPerformanceCounter(int64_t*); int __stdcall QueryPerformanceFrequency(int64_t*);')
+local tick0, freq = ffi.new('int64_t[1]'), ffi.new('int64_t[1]')
+ffi.C.QueryPerformanceFrequency(freq)
+local function ms() ffi.C.QueryPerformanceCounter(tick0); return tonumber(tick0[0]) / tonumber(freq[0]) * 1000 end
+PL.cost = {}
+function PL.timed(name, fn)
+    return function(...)
+        local t = ms()
+        local r = fn(...)
+        PL.cost[name] = (PL.cost[name] or 0) + ms() - t
+        return r
+    end
+end
+-- файл и лог пишутся, когда открыта карта или закрывается игра, а не на ходу
+function PL.flush()
+    if PL.dirty then PL.save() end
+    for _, n in ipairs(PL.notes) do print('[SA 3D Map] ' .. n) end
+    PL.notes = {}
+end
+addEventHandler('onScriptTerminate', function(scr)
+    if scr == script.this then pcall(PL.flush) end
+end)
+
+local nextServer, lastTick = 0, nil
+function PL.tick(now)
+    if PL.dirty and now - PL.dirty > 120 then PL.save() end
+    -- долгие кадры: в лог, сколько из них заняла карта (не чаще раза в 3 секунды)
+    local dt = lastTick and now - lastTick or 0
+    lastTick = now
+    local c = PL.cost
+    if dt > 0.035 and dt < 1 and now >= (PL.nextSlow or 0) and #PL.notes < 60 then
+        PL.nextSlow = now + 3
+        PL.notes[#PL.notes + 1] = string.format('slow frame %.0f ms: radar list %.1f, radar icons %.1f, map logic %.0f, map drawing %.0f',
+            dt * 1000, c.list or 0, c.icons or 0, (data.tMain or 0) * 1000, (data.lastPresent or 0) * 1000)
+    end
+    c.list, c.icons = 0, 0
+    if now >= nextServer then
+        nextServer = now + 1
+        local online = true
+        if sampGetGamestate then
+            local ok, gs = pcall(sampGetGamestate)
+            online = ok and gs == 3
+        end
+        if online and sampGetCurrentServerName then
+            local okN, name = pcall(sampGetCurrentServerName)
+            local okA, ip, port = pcall(sampGetCurrentServerAddress)
+            local key, title = PL.serverKey(okN and name, okA and ip and (tostring(ip) .. '_' .. tostring(port)))
+            if key and key ~= PL.key then PL.load(key, title) end
+        end
+    end
+end
+end)()
 -- цвет метки игрока = цвет его ника (клист) в SA-MP; nil - не игрок или скрыт
 local function playerRGB(handle)
     if not (sampGetPlayerIdByCharHandle and sampGetPlayerColor) then return nil end
@@ -2981,6 +3643,12 @@ local function blipPos(b, kind)
     return nil
 end
 
+-- номер значка сервера -> вид в списке мест; чего нет здесь - в неизвестных
+local SPRITE_CAT = { [31] = 'houseG', [32] = 'houseR', [35] = 'save', [22] = 'hospital', [30] = 'police', [52] = 'bank', [25] = 'casino', [44] = 'casino',
+    [6] = 'gun', [18] = 'gun', [10] = 'food', [14] = 'food', [29] = 'food', [17] = 'food', [50] = 'food', [48] = 'bar', [49] = 'bar',
+    [7] = 'barber', [39] = 'barber', [45] = 'clothes', [54] = 'gym', [27] = 'sto', [63] = 'graf', [55] = 'impound', [36] = 'school', [51] = 'truck',
+    [5] = 'air', [9] = 'boat', [20] = 'fire', [33] = 'flag', [53] = 'flag', [19] = 'enemy', [58] = 'gang', [59] = 'gang', [60] = 'gang', [61] = 'gang', [62] = 'gang' }
+local liveIcons = {}
 -- текущие значки: { x, y, z, rgb, glyph, name }
 local function readBlips()
     local list = {}
@@ -3007,9 +3675,20 @@ local function readBlips()
                     -- которого SA-MP показывает точкой по координатам, - рисуются одинаково
                     glyph, name = 'player', 'Игрок'
                 else
-                    rgb, glyph, name = G_MISC, 'dot', 'Метка'
+                    rgb, glyph, name = G_MISC, '?', 'Неизвестная метка'
                 end
-                list[#list + 1] = { x = x, y = y, z = z, rgb = rgb, glyph = glyph, name = name, short = bit.band(b.flags, 4) ~= 0 }
+                local short = bit.band(b.flags, 4) ~= 0
+                if glyph == 'player' then list[#list + 1] = { x = x, y = y, z = z, rgb = rgb, glyph = glyph, name = name, short = short }
+                else
+                    -- значок сервера: одна и та же таблица, пока он стоит (чтобы его можно было выбрать)
+                    local it = liveIcons[i]
+                    if not it or it.sprite ~= b.sprite then
+                        it = { live = true, slot = i, sprite = b.sprite, cat = SPRITE_CAT[b.sprite] or 'unknown', name = name }
+                        liveIcons[i] = it
+                    end
+                    it.x, it.y, it.z, it.rgb, it.glyph, it.short = x, y, z, rgb, glyph, short
+                    list[#list + 1] = it
+                end
             end
         end
     end
@@ -3043,6 +3722,11 @@ local imPainter = {
         lib.ImDrawList_AddConvexPolyFilled(gDL, P, n, col)
     end,
 }
+
+local litePainter = setmetatable({ circ = function(x, y, r, col, seg)
+    A.x, A.y = x, y
+    lib.ImDrawList_AddCircleFilled(gDL, A, r, col, math.min(8, seg or 8))
+end }, { __index = imPainter })
 
 -- Значки рисуются примитивами в нормированных координатах (-1..1, y вниз) внутри кружка.
 -- fg - белый, bg - цвет кружка (для вырезов)
@@ -3160,6 +3844,29 @@ local GLYPHS = {
         L({ -0.58, -0.9, -0.58, 0.9 }, 0.15); T(-0.52, -0.9, 0.82, -0.48, -0.52, -0.05)
     end,
     ['!'] = function() R(-0.15, -0.85, 0.15, 0.3, nil, 0.08); O(0, 0.62, 0.17) end,
+    cart = function()   -- тележка
+        L({ -0.95, -0.7, -0.62, -0.7, -0.32, 0.32, 0.65, 0.32 }, 0.16); Q({ -0.52, -0.45, 0.92, -0.45, 0.68, 0.12, -0.36, 0.12 })
+        O(-0.2, 0.7, 0.18); O(0.52, 0.7, 0.18)
+    end,
+    pump = function()   -- колонка
+        R(-0.72, -0.85, 0.2, 0.85, nil, 0.1); R(-0.52, -0.62, 0, -0.15, 'bg')
+        L({ 0.2, 0.05, 0.5, 0.05, 0.5, 0.6, 0.8, 0.6, 0.8, -0.35, 0.45, -0.7 }, 0.14)
+    end,
+    bed = function()
+        R(-0.95, -0.62, -0.75, 0.68); R(-0.95, 0.12, 0.95, 0.42); R(0.75, 0.12, 0.95, 0.68)
+        O(-0.45, -0.14, 0.22); R(-0.16, -0.3, 0.94, 0.12, nil, 0.12)
+    end,
+    car = function()
+        Q({ -0.62, -0.08, -0.4, -0.6, 0.4, -0.6, 0.62, -0.08 }); R(-0.92, -0.14, 0.92, 0.4, nil, 0.14)
+        O(-0.5, 0.45, 0.25); O(0.5, 0.45, 0.25); O(-0.5, 0.45, 0.11, 'bg'); O(0.5, 0.45, 0.11, 'bg')
+        Q({ -0.38, -0.12, -0.27, -0.44, 0.27, -0.44, 0.38, -0.12 }, 'bg')
+    end,
+    bag = function()
+        R(-0.72, -0.3, 0.72, 0.85, nil, 0.1); L({ -0.35, -0.25, -0.35, -0.68, 0.35, -0.68, 0.35, -0.25 }, 0.16)
+    end,
+    brief = function()   -- портфель
+        R(-0.92, -0.4, 0.92, 0.72, nil, 0.12); L({ -0.35, -0.4, -0.35, -0.74, 0.35, -0.74, 0.35, -0.4 }, 0.17); R(-0.92, 0.08, 0.92, 0.2, 'bg')
+    end,
     dot = function() O(0, 0, 0.5) end,
     ['$'] = function()
         L({ 0.55, -0.52, 0.3, -0.68, -0.3, -0.68, -0.55, -0.42, -0.38, -0.1, 0.38, 0.1, 0.55, 0.42, 0.3, 0.68, -0.3, 0.68, -0.55, 0.52 }, 0.2)
@@ -3180,6 +3887,25 @@ end
 
 -- для радара: рисуется ImGui (как на карте) поверх кадра
 radarIcons.glyph = glyphDraw
+function radarIcons.draw(dl, g, x, y, r, col, bg)
+    if P == nil then P = ffi.new('ImVec2[16]') end
+    gDL = dl
+    glyphDraw(imPainter, g, x, y, r, col, bg)
+end
+-- неподвижные значки сервера понятного вида: по ним запоминаются места
+local SPRITE_PLACE = { [22] = 'hospital', [30] = 'police', [20] = 'fire', [25] = 'casino', [44] = 'casino', [6] = 'gun', [18] = 'gun',
+    [10] = 'food', [14] = 'food', [29] = 'food', [17] = 'food', [50] = 'food', [48] = 'bar', [49] = 'bar', [7] = 'barber', [39] = 'barber',
+    [45] = 'clothes', [54] = 'gym', [27] = 'sto', [63] = 'graf', [36] = 'school' }
+radarIcons.raw = readBlips
+function radarIcons.fixed()
+    local t = {}
+    for i = 0, MAX_BLIPS - 1 do
+        local b = BLIPS[i]
+        local cat, kind = SPRITE_PLACE[b.sprite], bit.band(bit.rshift(b.flags2, 2), 15)
+        if cat and bit.band(b.flags, 2) ~= 0 and (kind == 4 or kind == 5) then t[#t + 1] = { cat = cat, x = b.x, y = b.y, z = b.z } end
+    end
+    return t
+end
 -- Horizontal distance in world metres, independent of radar zoom and rotation.
 function radarIcons.distance(dl,x,y,k,round,wx,wy,px,py)
     if not (wx and wy and px and py) or dl._VtxCurrentIdx>62000 then return end
@@ -3201,70 +3927,113 @@ end
 
 function radarIcons.wide(dl,fr)
     local sh=radar.shot
-    if not radar.ready or gpu.lost or radarT.rtTex==nil or not sh.wide then return false end
+    if not radar.ready or gpu.lost or radarT.rtTex==nil or sh.wide~=settings.wide then return false end
     local io=imgui.GetIO()
-    local k=math.max(.65,io.DisplaySize.y/1080)
-    local h=math.max(205*k,fr.ry*2.35)
-    local w=h*1.76
-    local x=math.max(6*k,fr.cx-fr.rx*1.22)
-    local y=math.min(fr.cy-h*.5,io.DisplaySize.y-h-6*k)
+    local size=settings.radarSize
+    local base=math.max(.65,io.DisplaySize.y/1080)
+    local k=base*clamp(size,.8,1)
+    -- место прежнее: растёт вверх и вправо от нижнего левого угла
+    local round=not settings.wide
+    local h0=round and fr.ry*2 or math.max(205*base,fr.ry*2.35)
+    local ratio=round and 1 or 1.76
+    local h=math.min(h0*size,io.DisplaySize.y*.7,io.DisplaySize.x*.6/ratio)
+    local w=h*ratio
+    local x=round and fr.cx-fr.ry or math.max(6*base,fr.cx-fr.rx*1.22)
+    local y=math.min(fr.cy+h0*.5,io.DisplaySize.y-6*base)-h
+    data.radarPixels=w>560 and 1024 or gpu.expand and w<=280 and 256 or nil
     local cx,cy=x+w/2,y+h/2
-    local uv=0.5/1.76
+    local corner=round and h/2 or 16*k
+    local uv=round and .5 or 0.5/1.76
     local function rect(dx)
         A.x,A.y,B.x,B.y=x-dx,y-dx,x+w+dx,y+h+dx
     end
     rect(2*k)
-    lib.ImDrawList_AddRectFilled(dl,A,B,U32(17,22,30,225),18*k,15)
+    lib.ImDrawList_AddRectFilled(dl,A,B,U32(17,22,30,225),corner+2*k,15)
     rect(0)
     local a,b=imgui.ImVec2(0,.5-uv),imgui.ImVec2(1,.5+uv)
-    lib.ImDrawList_AddImageRounded(dl,ffi.cast('void*',radarT.rtTex),A,B,a,b,C_WHITE,16*k,15)
-    lib.ImDrawList_AddRectFilled(dl,A,B,U32(201,215,224,math.floor(42-30*data.light/32)),16*k,15)
+    lib.ImDrawList_AddImageRounded(dl,ffi.cast('void*',radarT.rtTex),A,B,a,b,C_WHITE,corner,15)
+    lib.ImDrawList_AddRectFilled(dl,A,B,U32(201,215,224,math.floor(42-30*data.light/32)),corner,15)
     local function project(wx,wy)
         local u,v=worldToRadar(wx,wy,sh.c,sh.s,sh.range,sh.x,sh.y)
         return u*h*.5,-v*h*.5
     end
     local function edge(dx,dy,pad)
-        local d=math.max(math.abs(dx)/(w/2-pad),math.abs(dy)/(h/2-pad),1)
+        local d
+        if round then d=math.max(math.sqrt(dx*dx+dy*dy)/(h/2-pad),1)
+        else d=math.max(math.abs(dx)/(w/2-pad),math.abs(dy)/(h/2-pad),1) end
         return cx+dx/d,cy+dy/d,d
     end
-    A.x,A.y,B.x,B.y=x+5*k,y+5*k,x+w-5*k,y+h-5*k
+    rect(0)
     lib.ImDrawList_PushClipRect(dl,A,B,true)
     local function point(p,wx,wy)
         local u,v=project(wx,wy)
         p.x,p.y=cx+u,cy+v
     end
-    local q=imgui.ImVec2(0,0)
-    for _,z in data.orderedZones() do
-        local u,v=project((z.x0+z.x1)/2,(z.y0+z.y1)/2)
-        local size=(z.x1-z.x0+z.y1-z.y0)*h*.25/sh.range
-        if math.abs(u)<w/2+size and math.abs(v)<h/2+size then
-            local col=(z.flash and os.clock()%1<.5) and z.flash or z
-            point(A,z.x0,z.y0);point(B,z.x0,z.y1);point(C,z.x1,z.y1);point(q,z.x1,z.y0)
-            lib.ImDrawList_AddQuadFilled(dl,A,B,C,q,U32(col.r,col.g,col.b,math.min(100,col.a)))
+    -- зоны уже нарисованы внутри самой картинки; здесь - только если видеокарта без трафарета
+    if not sh.zoned and not round then
+        local q=imgui.ImVec2(0,0)
+        for _,z in data.orderedZones() do
+            local u,v=project((z.x0+z.x1)/2,(z.y0+z.y1)/2)
+            local reach=(z.x1-z.x0+z.y1-z.y0)*h*.25/sh.range
+            if math.abs(u)<w/2+reach and math.abs(v)<h/2+reach then
+                local col=(z.flash and os.clock()%1<.5) and z.flash or z
+                point(A,z.x0,z.y0);point(B,z.x0,z.y1);point(C,z.x1,z.y1);point(q,z.x1,z.y0)
+                lib.ImDrawList_AddQuadFilled(dl,A,B,C,q,U32(col.r,col.g,col.b,math.min(100,col.a)))
+            end
         end
     end
     if route then
+        local lim=h/2-2*k
         for i=route.from,math.min(route.n-1,route.from+511) do
-            point(A,route.x[i],route.y[i]);point(B,route.x[i+1],route.y[i+1])
-            lib.ImDrawList_AddLine(dl,A,B,U32(58,156,255),4*k)
+            local u0,v0=project(route.x[i],route.y[i])
+            local u1,v1=project(route.x[i+1],route.y[i+1])
+            local t0,t1=0,1
+            if round then
+                local dx,dy=u1-u0,v1-v0
+                local qa,qb=dx*dx+dy*dy,u0*dx+v0*dy
+                local disc=qb*qb-qa*(u0*u0+v0*v0-lim*lim)
+                if qa<1e-6 or disc<=0 then t1=0 else
+                    disc=math.sqrt(disc)
+                    t0,t1=math.max(0,(-qb-disc)/qa),math.min(1,(-qb+disc)/qa)
+                end
+            end
+            if t1>t0 then
+                A.x,A.y=cx+u0+(u1-u0)*t0,cy+v0+(v1-v0)*t0
+                B.x,B.y=cx+u0+(u1-u0)*t1,cy+v0+(v1-v0)*t1
+                lib.ImDrawList_AddLine(dl,A,B,U32(58,156,255),4*k)
+            end
+        end
+    end
+    -- значки: все, что есть; одинаковые в одной точке мира - один раз. Игроки поверх остальных
+    local seen={}
+    for pass=1,2 do
+        for _,it in ipairs(fr.items) do
+            local player=it.glyph=='player'
+            if player==(pass==2) and dl._VtxCurrentIdx<49500 then
+                local dx,dy=project(it.x,it.y)
+                local r=(player and 4 or 9)*k
+                local sx,sy,d=edge(dx,dy,12*k)
+                local show=true
+                if it.short then
+                    -- ближние значки не прилипают к краю, а плавно уходят за него
+                    sx,sy=cx+dx,cy+dy
+                    if round then show=d==1 else show=math.abs(dx)<w/2+r+2*k and math.abs(dy)<h/2+r+2*k end
+                end
+                if show and not player then
+                    local key=it.glyph..math.floor(it.x+.5)..':'..math.floor(it.y+.5)
+                    show=not seen[key]
+                    seen[key]=true
+                end
+                if show then
+                    local col=U32(it.rgb[1],it.rgb[2],it.rgb[3])
+                    imPainter.circ(sx,sy,r+1.6*k,0xff201b18,18)
+                    imPainter.circ(sx,sy,r,col,18)
+                    if not player then glyphDraw(imPainter,it.glyph,sx,sy,r,C_WHITE,col) end
+                end
+            end
         end
     end
     lib.ImDrawList_PopClipRect(dl)
-    local occupied={}
-    for _,it in ipairs(fr.items) do
-        local dx,dy=project(it.x,it.y)
-        local sx,sy,d=edge(dx,dy,12*k)
-        local cell=math.floor(sx/(12*k))*10000+math.floor(sy/(12*k))
-        if not occupied[cell] and (not it.short or d==1) and dl._VtxCurrentIdx<49500 then
-            occupied[cell]=true
-            local player=it.glyph=='player'
-            local r=(player and 4 or 9)*k
-            local col=U32(it.rgb[1],it.rgb[2],it.rgb[3])
-            imPainter.circ(sx,sy,r+1.6*k,0xff201b18,18)
-            imPainter.circ(sx,sy,r,col,18)
-            if not player then glyphDraw(imPainter,it.glyph,sx,sy,r,C_WHITE,col) end
-        end
-    end
     local nx,ny=edge(sh.s*w,-sh.c*w,11*k)
     imPainter.circ(nx,ny,10*k,0xec1c1716,22)
     local sz=imgui.CalcTextSize('N')
@@ -3278,19 +4047,20 @@ function radarIcons.wide(dl,fr)
         imPainter.circ(sx,sy,7*k,C_MARK,20)
     end
     local px,py=playerPos()
+    local mx,my=cx,cy
     if px then
         local u,v=project(px,py)
-        cx,cy=edge(u,v,14*k)
+        mx,my=edge(u,v,14*k)
     end
     local ok,hd=pcall(getCharHeading,PLAYER_PED)
     local angle=math.rad(ok and hd or 0)-math.atan2(sh.s,sh.c)
     local dx,dy=-math.sin(angle),-math.cos(angle)
-    imPainter.circ(cx,cy,12*k,0xf3231e1b,24)
-    imPainter.tri(cx+dx*10*k,cy+dy*10*k,cx-(dx*6+dy*6)*k,cy+(-dy*6+dx*6)*k,cx+(-dx*6+dy*6)*k,cy-(dy*6+dx*6)*k,C_WHITE)
-    radarIcons.distance(dl,x+24*k,y+24*k,k,false,wx,wy,px,py)
+    imPainter.circ(mx,my,12*k,0xf3231e1b,24)
+    imPainter.tri(mx+dx*10*k,my+dy*10*k,mx-(dx*6+dy*6)*k,my+(-dy*6+dx*6)*k,mx+(-dx*6+dy*6)*k,my-(dy*6+dx*6)*k,C_WHITE)
+    if round then radarIcons.distance(dl,cx,y,k,true,wx,wy,px,py)
+    else radarIcons.distance(dl,x+24*k,y+24*k,k,false,wx,wy,px,py) end
     return true
 end
-
 radarIcons.drawIm = function(dl, fr)
     if P == nil then P = ffi.new('ImVec2[16]') end
     gDL = dl
@@ -3317,7 +4087,11 @@ radarIcons.drawIm = function(dl, fr)
         radarIcons.distance(dl,fr.cx,fr.cy-fr.ry,math.max(.65,imgui.GetIO().DisplaySize.y/1080),true,wx,wy,px,py)
     end
 end
-radarIcons.list = function() return readBlips() end
+radarIcons.list = function()
+    local list = readBlips()
+    local px, py = playerPos()
+    return data.poi.merge(list, px or 0, py or 0, 1200)
+end
 -- Иконки игры на радаре на время CRadar::DrawBlips помечаются "не показывать" (вместо них
 -- рисуются наши), потом пометки возвращаются. Стрелку игрока и север игра рисует как обычно.
 local KEEP = { [2] = true, [3] = true, [4] = true, [56] = true, [57] = true }
@@ -3338,9 +4112,11 @@ radarIcons.restore = function()
     for k = 1, hidN do BLIPS[hidIdx[k]].flags2 = hidVal[k] end
     hidN = 0
 end
+radarIcons.list = data.poi.timed('list', radarIcons.list)
+radarIcons.drawIm = data.poi.timed('icons', radarIcons.drawIm)
 drawBlips = function(dl, p, cx0, cy0, hovered)
     if not getCharCoordinates then return end
-    local list = readBlips()
+    local list = data.poi.merge(readBlips())
     if #list == 0 then return end
     if P == nil then P = ffi.new('ImVec2[16]') end
     local s = fonts.scale
@@ -3351,11 +4127,15 @@ drawBlips = function(dl, p, cx0, cy0, hovered)
         it.sx, it.sy = sx + cx0, sy + cy0
     end
     table.sort(list, function(a, b) return a.sy < b.sy end)
+    local hits = {}
+    data.poi.hits = hits
     local shadow, white = U32(0, 0, 0, 70), U32(255, 255, 255, 255)
     for _, it in ipairs(list) do
         if dl._VtxCurrentIdx>49000 then break end
         local gx, gy = it.sx, it.sy
-        if gx>cx0-25 and gx<cx0+p.w+25 and gy>cy0-25 and gy<cy0+p.h+55 then
+        -- мест может быть несколько сотен: часть буфера остаётся игрокам и значкам сервера
+        local room = not it.cat or dl._VtxCurrentIdx<47000
+        if room and not (it == data.poi.sel and settings.legend and settings.places) and gx>cx0-25 and gx<cx0+p.w+25 and gy>cy0-25 and gy<cy0+p.h+55 then
         local col = U32(it.rgb[1], it.rgb[2], it.rgb[3], 255)
         local cx, cy, r
         if it.glyph == 'player' then
@@ -3364,7 +4144,16 @@ drawBlips = function(dl, p, cx0, cy0, hovered)
             A.x, A.y = cx, cy
             lib.ImDrawList_AddCircleFilled(dl, A, r + 1.5 * s, U32(20, 20, 25, 230), 14)
             lib.ImDrawList_AddCircleFilled(dl, A, r, col, 14)
-        elseif small then
+        elseif (small or it.cat and it.cat ~= 'mine' and p.ppm < 0.8) and it.glyph ~= 'dot' and dl._VtxCurrentIdx<44000 then
+            -- издалека: тот же значок без ножки, попроще нарисованный (мест бывает больше трёхсот)
+            r = (p.ppm < 0.35 and 6.6 or 7.6) * s
+            cx, cy = gx, gy
+            A.x, A.y = cx, cy
+            lib.ImDrawList_AddCircleFilled(dl, A, r + 1.2 * s, white, 14)
+            lib.ImDrawList_AddCircleFilled(dl, A, r, col, 14)
+            gDL = dl
+            glyphDraw(litePainter, it.glyph, cx, cy, r, white, col)
+        elseif small or it.cat and it.cat ~= 'mine' and p.ppm < 0.8 then
             r = 4 * s
             cx, cy = gx, gy
             A.x, A.y = cx, cy
@@ -3388,6 +4177,7 @@ drawBlips = function(dl, p, cx0, cy0, hovered)
             gDL = dl
             glyphDraw(imPainter, it.glyph, cx, cy, r, white, col)
         end
+        if it.cat then it.hx, it.hy, it.hr = cx, cy, r; hits[#hits + 1] = it end
         end
     end
 end
@@ -4098,6 +4888,454 @@ function data.flat(dl,p,x0,y0,radius)
 end
 
 
+
+-------------------------------------------------------------------------------
+-- Список мест слева сверху: виды, переключение мест одного вида стрелками, свои метки
+-------------------------------------------------------------------------------
+;(function()
+local PL = data.poi
+PL.scroll, PL.kind = 0, nil
+local nameBuf, nameFor, nameText = nil, nil, nil
+
+function PL.isTyping() return PL.typing and shouldShow() end
+
+-- порядок: от ближайшего к игроку
+local function order(cat)
+    local t = {}
+    for _, p in ipairs(PL.list) do if p.cat == cat then t[#t + 1] = p end end
+    for _, b in ipairs(PL.live) do if b.cat == cat then t[#t + 1] = b end end
+    local px, py = playerPos()
+    if not px then px, py = view.x, view.y end
+    local function d(p) return (p.x - px) ^ 2 + (p.y - py) ^ 2 end
+    table.sort(t, function(a, b) return d(a) < d(b) end)
+    return t
+end
+local function rev() return PL.ver * 1000000 + PL.liveVer end
+local function flyTo(p)
+    local z = p.z or groundZ(p.x, p.y)
+    PL.fly = { t = os.clock(), x = view.x, y = view.y, z = view.z, ppm = view.ppm, x1 = p.x, y1 = p.y, z1 = z, ppm1 = math.max(view.ppm, 1.8) }
+end
+PL.flyTo = flyTo
+function PL.flyStep(stop)
+    local f = PL.fly
+    if not f then return end
+    if stop then PL.fly = nil; return end
+    local k = clamp((os.clock() - f.t) / 0.4, 0, 1)
+    k = k * k * (3 - 2 * k)
+    view.x, view.y, view.z = f.x + (f.x1 - f.x) * k, f.y + (f.y1 - f.y) * k, f.z + (f.z1 - f.z) * k
+    view.ppm = f.ppm * (f.ppm1 / f.ppm) ^ k
+    if k >= 1 then PL.fly = nil end
+end
+function PL.refresh()
+    if not PL.kind then PL.order = nil; return end
+    if PL.order and PL.orderVer == rev() then return end
+    local old = PL.sel
+    PL.order, PL.orderVer = order(PL.kind), rev()
+    PL.sel, PL.index = nil, 0
+    for i, p in ipairs(PL.order) do if p == old then PL.sel, PL.index = p, i end end
+end
+function PL.pick(cat)
+    if PL.kind ~= cat then PL.sel = nil end
+    PL.kind, PL.order = cat, nil
+    PL.refresh()
+    PL.reveal = true
+end
+function PL.step(d)
+    PL.refresh()
+    local n = PL.order and #PL.order or 0
+    if n == 0 then return end
+    local i = PL.index or 0
+    if i == 0 then i = d > 0 and 1 or n else i = (i - 1 + d) % n + 1 end
+    PL.index, PL.sel = i, PL.order[i]
+    flyTo(PL.sel)
+end
+-- ближайшее к игроку место вида: выбрать и проложить маршрут
+function PL.nearest(cat)
+    PL.kind, PL.sel, PL.order = cat, nil, nil   -- игрок мог уехать: порядок считается заново
+    PL.refresh()
+    local p = PL.order and PL.order[1]
+    if not p then return end
+    PL.index, PL.sel, PL.reveal = 1, p, true
+    flyTo(p)
+    setWaypoint(p.x, p.y)
+    return p
+end
+PL.nearBtn = {}
+function PL.newMine(x, y)
+    local p = PL.addMine(x, y)
+    PL.kind, PL.sel, PL.order = 'mine', p, nil
+    PL.refresh()
+    settings.legend, PL.reveal = true, true
+    return p
+end
+-- щелчок по значку на карте
+function PL.choose(it)
+    PL.kind, PL.sel, PL.order = it.cat, it, nil
+    PL.refresh()
+    PL.fly = nil
+    settings.legend, PL.reveal = true, true
+end
+function PL.clickMap(mx, my)
+    local best, bestD
+    for _, it in ipairs(PL.hits or {}) do
+        local d = (it.hx - mx) ^ 2 + (it.hy - my) ^ 2
+        if d <= (it.hr + 3 * fonts.scale) ^ 2 and (not best or d < bestD) then best, bestD = it, d end
+    end
+    if best then PL.choose(best) end
+    return best
+end
+-- виды, которые есть на этом сервере
+local function shown()
+    if PL.shownVer ~= rev() then
+        local n = {}
+        for _, p in ipairs(PL.list) do n[p.cat] = (n[p.cat] or 0) + 1 end
+        for _, b in ipairs(PL.live) do n[b.cat] = (n[b.cat] or 0) + 1 end
+        PL.shown, PL.shownVer = {}, rev()
+        local last = ''
+        for _, c in ipairs(PL.cats) do
+            if n[c[1]] or c[1] == 'mine' then
+                local g = PL.groupOf(c[1])
+                PL.shown[#PL.shown + 1] = { cat = PL.cat[c[1]], n = n[c[1]] or 0, off = PL.hides(c[1]), group = g, head = g ~= last and g or nil, top = g ~= last and 24 or 0 }
+                last = g
+            end
+        end
+    end
+    return PL.shown
+end
+PL.rows = shown
+-- скрыть или вернуть сразу несколько видов: группу или всё
+local function groupOff(g)
+    local any = false
+    for _, r in ipairs(shown()) do if (g == 'all' or r.group == g) and r.cat.id ~= 'mine' then if not r.off then return false end any = true end end
+    return any
+end
+local function toggleGroup(g)
+    local off = groupOff(g)
+    local t = {}
+    for _, r in ipairs(shown()) do if (g == 'all' or r.group == g) and r.cat.id ~= 'mine' and r.off == off then t[#t + 1] = r.cat.id end end
+    for _, id in ipairs(t) do PL.toggleCat(id) end
+end
+PL.eyes = {}
+function PL.keys()
+    if not settings.legend then return end
+    local dv = (keyPressed(vk.VK_DOWN) and 1 or 0) - (keyPressed(vk.VK_UP) and 1 or 0)
+    local dh = (keyPressed(vk.VK_RIGHT) and 1 or 0) - (keyPressed(vk.VK_LEFT) and 1 or 0)
+    local t = shown()
+    if dv ~= 0 then
+        local at = 0
+        for i, r in ipairs(t) do if r.cat.id == PL.kind then at = i end end
+        at = at == 0 and (dv > 0 and 1 or #t) or (at - 1 + dv) % #t + 1
+        PL.pick(t[at].cat.id)
+    end
+    if dh ~= 0 then
+        if not PL.kind then
+            for _, r in ipairs(t) do if r.n > 0 then PL.pick(r.cat.id); break end end
+        end
+        PL.step(dh)
+    end
+end
+
+local function fit(str, width)
+    if imgui.CalcTextSize(str).x <= width then return str end
+    while #str > 0 and imgui.CalcTextSize(str .. '...').x > width do str = str:gsub('[%z\1-\127\192-\255][\128-\191]*$', '') end
+    return str .. '...'
+end
+-- кириллица, пришедшая из окна игры байтами CP1251
+local function fixInput(s)
+    return (s:gsub('\195([\128-\191])', function(c)
+        local u = 0x410 + c:byte() - 0x80
+        return string.char(0xC0 + math.floor(u / 64), 0x80 + u % 64)
+    end):gsub('\194\168', '\208\129'):gsub('\194\184', '\209\145'):gsub('[\t\r\n]', ' '))
+end
+PL.fixInput = fixInput
+
+-- выбранное место на карте: кольцо и подпись
+function PL.drawSelected(dl, p, cx0, cy0)
+    local it = PL.sel
+    if not it or not settings.legend or not settings.places then return end
+    local s = fonts.scale
+    local gx, gy = worldToCanvas(p, it.x, it.y, it.z or groundZ(it.x, it.y))
+    gx, gy = gx + cx0, gy + cy0
+    local r = 12 * s
+    local cy = gy - 9 * s - r
+    local col = U32(it.rgb[1], it.rgb[2], it.rgb[3])
+    local pulse = os.clock() % 1.4 / 1.4
+    A.x, A.y = gx, cy
+    lib.ImDrawList_AddCircleFilled(dl, A, r + 12 * s * pulse, U32(255, 255, 255, math.floor(90 * (1 - pulse))), 32)
+    A.x, A.y, B.x, B.y = gx, gy, gx, cy + r
+    lib.ImDrawList_AddLine(dl, A, B, C_WHITE, 2 * s)
+    A.x, A.y = gx, cy
+    lib.ImDrawList_AddCircleFilled(dl, A, r + 2 * s, C_WHITE, 28)
+    lib.ImDrawList_AddCircleFilled(dl, A, r, col, 28)
+    radarIcons.draw(dl, it.glyph, gx, cy, r, C_WHITE, col)
+    local size = imgui.CalcTextSize(it.name)
+    local x, y = math.floor(gx - size.x / 2), math.floor(cy - r - size.y - 14 * s)
+    A.x, A.y, B.x, B.y = x - 10 * s, y - 5 * s, x + size.x + 10 * s, y + size.y + 5 * s
+    lib.ImDrawList_AddRectFilled(dl, A, B, U32(13, 18, 26, 225), 8 * s, 15)
+    A.x, A.y = x, y
+    lib.ImDrawList_AddText(dl, A, C_WHITE, it.name, nil)
+end
+
+function PL.draw(cx0, cy0, cw, ch)
+    if PL.dirty and os.clock() - PL.dirty > 1.5 or #PL.notes > 0 then PL.flush() end
+    PL.refresh()
+    local s = fonts.scale
+    local io = imgui.GetIO()
+    -- карта закрывается по Esc раньше, чем клавиша отпущена, и для ImGui она оставалась зажатой:
+    -- поле с названием из-за этого сразу сбрасывалось
+    for key = 8, 254 do if io.KeysDown[key] and not isKeyDown(key) then io.KeysDown[key] = false end end
+    local W, ROW, HEAD = 290, 31, 46
+    local top = fullscreen and 40 or 12
+    local ink, sub, skyBlue = U32(240, 244, 247), U32(161, 174, 191), U32(103, 177, 255)
+    local field, hover, base = U32(46, 55, 68), U32(61, 73, 88), U32(16, 21, 28)
+    local t = shown()
+    local function extra(id)   -- высота раскрытой части
+        if id ~= PL.kind then return 0 end
+        if PL.sel then return id == 'mine' and 174 or 100 end
+        return (PL.order and #PL.order > 0) and 44 or 0
+    end
+    local total = 0
+    for _, r in ipairs(t) do total = total + r.top + ROW + extra(r.cat.id) end
+    local target = settings.legend and 1 or 0   -- панель плавно уезжает вверх, под ней остаётся стрелка
+    local k = PL.slide or target
+    k = k + (target - k) * math.min(1, io.DeltaTime * 16)
+    if math.abs(target - k) < 0.004 then k = target end
+    PL.slide = k
+    local open = k > 0
+    local room = math.max(60, ch / s - top - 70 - HEAD - 46)
+    local listH = math.min(total, room)
+    local H = HEAD + listH + 46
+    local TAB = 24
+
+    imgui.SetCursorScreenPos(imgui.ImVec2(cx0 + 12 * s, cy0 + top * s))
+    imgui.PushStyleVarVec2(lib.ImGuiStyleVar_WindowPadding, imgui.ImVec2(0, 0))
+    imgui.BeginChild('##places', imgui.ImVec2(W * s, (H * k + TAB) * s), false, imgui.WindowFlags.NoScrollbar + imgui.WindowFlags.NoScrollWithMouse)
+    local dl = imgui.GetWindowDrawList()
+    local x, y = cx0 + 12 * s, cy0 + top * s
+    PL.rect = k > 0.5 and { x, y, x + W * s, y + (H * k + TAB) * s } or { x + (W / 2 - 34) * s, y, x + (W / 2 + 34) * s, y + (H * k + TAB) * s }
+    local over = imgui.IsWindowHovered(1 + 32)   -- вместе с полем ввода и зажатыми кнопками
+    local function box(l, tp, w, h, col, r)
+        A.x, A.y = x + l * s, y + tp * s
+        B.x, B.y = A.x + w * s, A.y + h * s
+        lib.ImDrawList_AddRectFilled(dl, A, B, col, (r or 9) * s, 15)
+    end
+    local function text(l, tp, str, col, align, font)
+        if font then imgui.PushFont(font) end
+        local size = imgui.CalcTextSize(str)
+        A.x, A.y = math.floor(x + l * s - size.x * (align or 0) + .5), math.floor(y + tp * s - size.y / 2 + .5)
+        lib.ImDrawList_AddText(dl, A, col or ink, str, nil)
+        if font then imgui.PopFont() end
+    end
+    local function hit(id, l, tp, w, h)
+        imgui.SetCursorScreenPos(imgui.ImVec2(x + l * s, y + tp * s))
+        local click = imgui.InvisibleButton('##pl_' .. id, imgui.ImVec2(w * s, h * s))
+        return click, imgui.IsItemHovered()
+    end
+    local function button(id, l, tp, w, h, label, accent)
+        local click, o = hit(id, l, tp, w, h)
+        box(l, tp, w, h, accent and (o and U32(143, 201, 255) or skyBlue) or (o and hover or field), 8)
+        text(l + w / 2, tp + h / 2, label, accent and base or ink, .5)
+        return click
+    end
+    local function arrow(id, l, tp, dir)
+        local click, o = hit(id, l, tp, 30, 30)
+        box(l, tp, 30, 30, o and hover or field, 8)
+        local mx, my = x + (l + 15) * s, y + (tp + 15) * s
+        A.x, A.y, B.x, B.y, C.x, C.y = mx + 5 * dir * s, my, mx - 3.5 * dir * s, my - 6 * s, mx - 3.5 * dir * s, my + 6 * s
+        lib.ImDrawList_AddTriangleFilled(dl, A, B, C, ink)
+        return click
+    end
+
+    -- глаз: показать или скрыть на карте. Перечёркнут - скрыто
+    local function eyeButton(key, l, tp, off)
+        local click, o = hit('see_' .. key, l - 15, tp - 13, 30, 26)
+        local cx, cy = x + l * s, y + tp * s
+        PL.eyes[key] = { cx, cy }
+        local col = o and skyBlue or off and U32(105, 117, 133) or U32(190, 201, 214)
+        local w, h, px, pt, pb = 7.5 * s, 4.6 * s, nil, nil, nil
+        for k = 0, 8 do
+            local u = k / 4 - 1
+            local qx, v = cx + u * w, (1 - u * u) * h
+            if px then
+                A.x, A.y, B.x, B.y = px, cy - pt, qx, cy - v
+                lib.ImDrawList_AddLine(dl, A, B, col, 1.5 * s)
+                A.x, A.y, B.x, B.y = px, cy + pt, qx, cy + v
+                lib.ImDrawList_AddLine(dl, A, B, col, 1.5 * s)
+            end
+            px, pt = qx, v
+        end
+        A.x, A.y = cx, cy
+        lib.ImDrawList_AddCircleFilled(dl, A, 2.1 * s, col, 12)
+        if off then
+            A.x, A.y, B.x, B.y = cx - 6 * s, cy + 6 * s, cx + 6 * s, cy - 6 * s
+            lib.ImDrawList_AddLine(dl, A, B, col, 1.7 * s)
+        end
+        return click, o
+    end
+    -- прицел: маршрут к ближайшему
+    local function nearButton(id, l, tp)
+        local click, o = hit('near_' .. id, l - 13, tp - 13, 26, 26)
+        local cx, cy = x + l * s, y + tp * s
+        PL.nearBtn[id] = { cx, cy }
+        local col = o and skyBlue or U32(190, 201, 214)
+        A.x, A.y = cx, cy
+        lib.ImDrawList_AddCircle(dl, A, 5 * s, col, 16, 1.5 * s)
+        lib.ImDrawList_AddCircleFilled(dl, A, 1.6 * s, col, 10)
+        for i = 0, 3 do
+            local dx, dy = (i == 0 and 1 or i == 1 and -1 or 0) * s, (i == 2 and 1 or i == 3 and -1 or 0) * s
+            A.x, A.y, B.x, B.y = cx + dx * 5, cy + dy * 5, cx + dx * 8, cy + dy * 8
+            lib.ImDrawList_AddLine(dl, A, B, col, 1.5 * s)
+        end
+        return click, o
+    end
+    do  -- стрелка под панелью: скрыть или развернуть
+        local click, o = hit('fold', W / 2 - 34, H * k, 68, TAB)
+        if click then settings.legend = not settings.legend; saveSettings() end
+        local tp, up = H * k, k > 0 and 8 or 0
+        A.x, A.y, B.x, B.y = x + (W / 2 - 34) * s, y + (tp - up) * s, x + (W / 2 + 34) * s, y + (tp + TAB - 2) * s
+        lib.ImDrawList_AddRectFilled(dl, A, B, o and U32(46, 55, 68, 245) or U32(13, 18, 26, 232), 9 * s, 15)
+        local mx, my, d = x + W / 2 * s, y + (tp + 10.5) * s, settings.legend and -1 or 1
+        A.x, A.y, B.x, B.y, C.x, C.y = mx, my + 4.5 * d * s, mx - 8 * s, my - 4 * d * s, mx + 8 * s, my - 4 * d * s
+        lib.ImDrawList_AddTriangleFilled(dl, A, B, C, o and skyBlue or ink)
+    end
+    if open then
+    y = y - H * (1 - k) * s
+    box(0, 0, W, H, U32(13, 18, 26, 255), 13)
+    text(14, PL.title ~= '' and 16 or 23, 'Места', ink)
+    if PL.title ~= '' then text(14, 33, PL.title, sub, 0, fonts.mini) end
+    end
+    local typing, act = false, nil
+    if open then
+        if eyeButton('@all', W - 22, 23, groupOff('all')) then act = function() toggleGroup('all'); saveSettings() end end
+        if over and io.MouseWheel ~= 0 then PL.scroll = PL.scroll - io.MouseWheel * ROW * 2 end
+        if PL.reveal then   -- выбранный вид целиком виден в списке
+            local at = 0
+            for _, r in ipairs(t) do
+                local h = r.top + ROW + extra(r.cat.id)
+                if r.cat.id == PL.kind then
+                    if at + h > PL.scroll + listH then PL.scroll = at + h - listH end
+                    if at < PL.scroll then PL.scroll = at end
+                end
+                at = at + h
+            end
+            PL.reveal = nil
+        end
+        PL.scroll = clamp(PL.scroll, 0, math.max(0, total - listH))
+        A.x, A.y, B.x, B.y = x, math.max(y + HEAD * s, cy0 + top * s), x + W * s, y + (HEAD + listH) * s
+        imgui.PushClipRect(imgui.ImVec2(A.x, A.y), imgui.ImVec2(B.x, B.y), true)
+        local at = HEAD - PL.scroll
+        for _, r in ipairs(t) do
+            local id, c = r.cat.id, r.cat
+            local h = ROW + extra(id)
+            if r.head then   -- заголовок группы
+                if at + r.top > HEAD and at < HEAD + listH then
+                    text(14, at + 14, r.head, sub, 0, fonts.mini)
+                    if eyeButton('@' .. r.head, W - 22, at + 13, groupOff(r.head)) then act = function() toggleGroup(r.group); saveSettings() end end
+                end
+                at = at + r.top
+            end
+            if at + h > HEAD and at < HEAD + listH then
+                local cur = id == PL.kind
+                if cur then box(6, at + 1, W - 12, h - 2, U32(33, 44, 60, 235), 9) end
+                -- значок вида: щелчок прячет или возвращает этот вид на карте
+                local eye, eo = hit('eye_' .. id, 8, at, 32, ROW)
+                local row, ro = hit('row_' .. id, 40, at, W - 106, ROW)
+                if not cur and (ro or eo) then box(6, at + 1, W - 12, ROW - 2, U32(46, 55, 68, 150), 9) end
+                local col = r.off and U32(62, 70, 82) or U32(c.rgb[1], c.rgb[2], c.rgb[3])
+                A.x, A.y = x + 24 * s, y + (at + ROW / 2) * s
+                lib.ImDrawList_AddCircleFilled(dl, A, 10 * s, col, 20)
+                radarIcons.draw(dl, c.glyph, A.x, A.y, 10 * s, r.off and sub or C_WHITE, col)
+                local near, no = false, false
+                if r.n > 0 then near, no = nearButton(id, W - 50, at + ROW / 2) end
+                if near then act = function() PL.nearest(id) end end
+                ro = ro or no
+                text(43, at + ROW / 2, no and 'Ближайшее' or c.title, no and skyBlue or r.off and sub or ink)
+                local count = cur and (PL.index or 0) > 0 and (PL.index .. ' / ' .. r.n) or tostring(r.n)
+                text(W - 68, at + ROW / 2, count, cur and skyBlue or sub, 1)
+                local see, so = eyeButton(id, W - 22, at + ROW / 2, r.off)
+                eye, eo = eye or see, eo or so
+                if eye then act = function() PL.toggleCat(id); saveSettings() end end
+                if row then act = function() if PL.kind ~= id then PL.pick(id) end; PL.step(1) end end
+                if cur and extra(id) > 0 then
+                    local p, q = PL.sel, at + ROW + 4
+                    if arrow('prev', 12, q, -1) then act = function() PL.step(-1) end end
+                    if arrow('next', W - 42, q, 1) then act = function() PL.step(1) end end
+                    if p then
+                        -- название правится у любой метки
+                        if nameFor ~= p or (not PL.typing and nameText ~= p.name) then
+                            nameBuf = nameBuf or imgui.new.char[64]()
+                            ffi.fill(nameBuf, 64)
+                            ffi.copy(nameBuf, PL.cut(p.name, 31))
+                            nameFor, nameText = p, p.name
+                        end
+                        if PL.typing then box(45.5, q - 1.5, W - 91, 33, skyBlue, 10) end
+                        imgui.SetCursorScreenPos(imgui.ImVec2(x + 47 * s, y + q * s))
+                        imgui.PushStyleVarVec2(lib.ImGuiStyleVar_FramePadding, imgui.ImVec2(9 * s, math.max(2, (30 * s - imgui.GetFontSize()) / 2)))
+                        imgui.PushItemWidth((W - 94) * s)
+                        imgui.PushStyleColor(imgui.Col.FrameBg, imgui.ImVec4(0.18, 0.216, 0.267, 1))
+                        if imgui.InputText('##pl_input', nameBuf, 63, lib.ImGuiInputTextFlags_AutoSelectAll) then
+                            PL.rename(p, fixInput(ffi.string(nameBuf)))
+                            nameText = p.name
+                        end
+                        typing = imgui.IsItemActive()
+                        imgui.PopStyleColor(1)
+                        imgui.PopStyleVar(1)
+                        imgui.PopItemWidth()
+                        if id == 'mine' then
+                            for i, v in ipairs(PL.mineColors) do
+                                local l = 12 + (i - 1) * 40
+                                if hit('col' .. i, l, q + 38, 36, 28) then act = function() p.color = i; PL.style(p); PL.touch() end end
+                                A.x, A.y = x + (l + 18) * s, y + (q + 52) * s
+                                if i == p.color then lib.ImDrawList_AddCircleFilled(dl, A, 12 * s, C_WHITE, 24) end
+                                lib.ImDrawList_AddCircleFilled(dl, A, 9.5 * s, U32(v[1], v[2], v[3]), 24)
+                            end
+                            for i, g in ipairs(PL.mineIcons) do
+                                local l = 12 + (i - 1) * 40
+                                local ic, io2 = hit('ico' .. i, l, q + 72, 36, 32)
+                                if ic then act = function() p.icon = i; PL.style(p); PL.touch() end end
+                                local bg = i == p.icon and U32(p.rgb[1], p.rgb[2], p.rgb[3]) or io2 and hover or field
+                                box(l, q + 72, 36, 32, bg, 8)
+                                radarIcons.draw(dl, g, x + (l + 18) * s, y + (q + 88) * s, 13 * s, C_WHITE, bg)
+                            end
+                        end
+                        local b = q + (id == 'mine' and 112 or 38)
+                        local half = (W - 32) / 2
+                        local function drop()
+                            local i = PL.index
+                            PL.remove(p)
+                            PL.sel = nil
+                            PL.refresh()
+                            if PL.order[1] then PL.index = math.min(i, #PL.order); PL.sel = PL.order[PL.index] end
+                        end
+                        local own = id == 'mine'
+                        if button('route', 12, b, half, 32, 'Маршрут', true) then act = function() setWaypoint(p.x, p.y) end end
+                        if own then   -- удаляются только свои метки
+                            if button('drop', 20 + half, b, half, 32, 'Удалить') then act = drop end
+                        elseif button('near', 20 + half, b, half, 32, 'Ближайшее') then act = function() PL.nearest(id) end end
+                        local px, py = playerPos()
+                        local note = px and math.floor(math.sqrt((p.x - px) ^ 2 + (p.y - py) ^ 2) + .5) .. ' м от вас' or ''
+                        if p.live then note = note .. '  /  значок сервера' end
+                        text(W / 2, b + 41, note, sub, .5, fonts.mini)
+                    else text(W / 2, q + 15, 'Выберите стрелкой', sub, .5) end
+                end
+            end
+            at = at + h
+        end
+        imgui.PopClipRect()
+        if total > listH then   -- полоска прокрутки
+            local h = listH * listH / total
+            box(W - 5, HEAD + (listH - h) * PL.scroll / (total - listH), 3, h, U32(120, 134, 152, 200), 2)
+        end
+        if button('add', 10, HEAD + listH + 6, W - 20, 33, 'Добавить свою метку     M') then act = function() PL.newMine(view.x, view.y) end end
+        if act then act() end   -- список меняется только после того, как нарисован
+    end
+    PL.typing = typing
+    if typing then PL.typedAt = os.clock() end
+    imgui.EndChild()
+    imgui.PopStyleVar(1)
+end
+end)()
+
 local function drawOverlay(dl, p, x0, y0, x1, y1)
     local s = fonts.scale
     -- компас
@@ -4232,7 +5470,7 @@ local function drawPanel(cw,ch)
         local _,over,active=hit(k,left-5,t+23,len+10,23)
         if active then
             local u=clamp(((imgui.GetIO().MousePos.x-x)/s-left)/len,0,1)
-            local n=k=='radarZoom' and 100 or 1
+            local n=k=='radarZoom' and 100 or k=='radarSize' and 20 or 1
             settings[k]=math.floor((lo+(hi-lo)*u)*n+.5)/n
             ui.pending=k
             if k=='voiceVolume' then data.voice.volume() end
@@ -4279,11 +5517,19 @@ local function drawPanel(cw,ch)
         toggle(t+72,'Свет от фонарей','pools')
         t=t+138
         section(t,'КАРТА И РАДАР')
-        box(0,t+17,w,136,surface,14)
+        box(0,t+17,w,186,surface,14)
         toggle(t+21,'Названия районов','labels')
         toggle(t+57,'Прямоугольный радар','wide')
         slider(t+97,'Масштаб радара','radarZoom',.5,2.5,'%.2fx')
-        t=t+178
+        slider(t+147,'Размер рамки радара','radarSize',.6,2,'%.2fx')
+        t=t+228
+        local lost=#data.poi.hidden+#data.poi.gone
+        section(t,'МЕСТА')
+        box(0,t+17,w,lost>0 and 128 or 86,surface,14)
+        toggle(t+21,'Места и список на карте','places')
+        toggle(t+57,'Места на радаре','placesRadar')
+        if lost>0 and button('unhide',10,t+97,w-20,36,'Вернуть скрытые и удалённые ('..lost..')') then data.poi.unhide() end
+        t=t+(lost>0 and 170 or 128)
         section(t,'АВТОПИЛОТ')
         box(0,t+17,w,92,surface,14)
         if toggle(t+21,'Включить автопилот','autopilot') then
@@ -4366,14 +5612,17 @@ local function drawPanel(cw,ch)
         text(5,t,label,sub)
         text(w-6,t,keys,ink,1)
     end
-    hint(565,'Поставить / снять метку','ПКМ  /  T')
-    hint(592,'Масштаб','Колесо')
-    hint(619,'Перемещение','ЛКМ')
-    hint(646,'Изменить ракурс','Shift + ЛКМ')
-    hint(673,'Игрок / весь штат','Home  /  End')
-    hint(700,'Обзор штата','Удерживать Z')
-    hint(727,'Сверху / сброс','3  /  R')
-    hint(754,'Закрыть карту','Esc')
+    hint(563,'Поставить / снять метку','ПКМ  /  T')
+    hint(586,'Масштаб','Колесо')
+    hint(608,'Перемещение','ЛКМ')
+    hint(631,'Изменить ракурс','Shift + ЛКМ')
+    hint(653,'Игрок / весь штат','Home  /  End')
+    hint(676,'Обзор штата','Удерживать Z')
+    hint(699,'Сверху / сброс','3  /  R')
+    hint(721,'Выбрать значок','ЛКМ')
+    hint(744,'Своя метка под курсором','M')
+    hint(766,'Список мест','Стрелки')
+    hint(789,'Закрыть карту','Esc')
 end
 
 
@@ -4385,7 +5634,8 @@ imgui.OnInitialize(function()
     if not doesFileExist(file) then file=getFolderPath(0x14) .. '\\trebucbd.ttf' end
     if doesFileExist(file) then
         local io = imgui.GetIO()
-        local ranges = io.Fonts:GetGlyphRangesCyrillic()
+        fonts.ranges = imgui.new.ImWchar[11](0x20, 0xFF, 0x400, 0x52F, 0x2010, 0x2026, 0x2116, 0x2116, 0, 0, 0)   -- кириллица, тире, кавычки, №
+        local ranges = fonts.ranges
         fonts.body = io.Fonts:AddFontFromFileTTF(file, math.floor(15 * scale), nil, ranges)
         fonts.mini = io.Fonts:AddFontFromFileTTF(file, math.max(10,math.floor(12*scale)), nil, ranges)
         fonts.title = io.Fonts:AddFontFromFileTTF(file, math.floor(22 * scale), nil, ranges)
@@ -4464,6 +5714,10 @@ imgui.OnFrame(shouldShow, function(self)
     imgui.SetCursorScreenPos(imgui.ImVec2(cx0, cy0))
     imgui.InvisibleButton('##mapcanvas', imgui.ImVec2(cw, ch))
     local hovered, active = imgui.IsItemHovered(), imgui.IsItemActive()
+    do  -- мышь над списком мест: карта под ним не двигается и метку не ставит
+        local r = data.poi.rect
+        if r and settings.places and io.MousePos.x >= r[1] and io.MousePos.x < r[3] and io.MousePos.y >= r[2] and io.MousePos.y < r[4] then hovered = false end
+    end
     handleInput(io, shot, hovered, active, cx0, cy0, cw, ch)
 
     -- заказ кадра на следующий Present
@@ -4473,7 +5727,7 @@ imgui.OnFrame(shouldShow, function(self)
     local mode = flat and 'atlas' or (view.yaw == 0 and '3d-north' or '3d')
     if data.lastMapMode ~= mode then
         data.lastMapMode = mode
-        print(string.format('1.0 map=%s yaw=%.2f tilt=%.2f zones=%s',mode,view.yaw,view.tilt,tostring(next(zones) ~= nil)))
+        print(string.format('1.1 map=%s yaw=%.2f tilt=%.2f zones=%s',mode,view.yaw,view.tilt,tostring(next(zones) ~= nil)))
     end
     if flat then
         shot=request
@@ -4495,6 +5749,7 @@ imgui.OnFrame(shouldShow, function(self)
         drawRouteMap(dl, shot, cx0, cy0)
         pcall(drawBlips, dl, shot, cx0, cy0, hovered)
         drawMarkers(dl, shot, cx0, cy0)
+        pcall(data.poi.drawSelected, dl, shot, cx0, cy0)
         drawOverlay(dl, shot, cx0, cy0, cx0 + cw, cy0 + ch)
         data.caption(dl,cx0+cw,cy0+ch)
     else
@@ -4508,6 +5763,7 @@ imgui.OnFrame(shouldShow, function(self)
         lib.ImDrawList_AddText(dl, A, C_WHITE, msg, nil)
     end
     lib.ImDrawList_PopClipRect(dl)
+    if settings.places then data.poi.draw(cx0, cy0, cw, ch) else data.poi.typing = false end
 
     if not fullscreen then
         imgui.SetCursorScreenPos(imgui.ImVec2(cx0 + cw + gap, cy0))
@@ -4537,14 +5793,51 @@ imgui.OnFrame(shouldShow, function(self)
     end
 end)
 
+-- /map3d - открыть или закрыть, /map3d off и on - вернуть обычную карту игры или нашу
+function data.mapCommand(arg)
+    arg = tostring(arg or ''):lower():match('^%s*(.-)%s*$')
+    if arg == '' then
+        if settings.map3d then cmdOpen = not cmdOpen
+        else chat('[SA 3D Map] Карта выключена. Включить: /map3d on', -1) end
+    elseif arg == 'on' or arg == 'off' then
+        settings.map3d = arg == 'on'
+        if not settings.map3d then cmdOpen = false end
+        pcall(data.menuBack, settings.map3d)
+        saveSettings()
+        chat(settings.map3d and '[SA 3D Map] 3D-карта включена' or '[SA 3D Map] 3D-карта выключена, в меню обычная карта игры. Включить: /map3d on', -1)
+    else chat('[SA 3D Map] /map3d - открыть карту, /map3d on - включить, /map3d off - выключить', -1) end
+end
+-- /radar3d off и on - обычный радар игры или наш
+function data.radarCommand(arg)
+    arg = tostring(arg or ''):lower():match('^%s*(.-)%s*$')
+    if arg == 'off' then
+        settings.radar3d = false
+        removeRadarHook()
+        radar.mapDrawn, radar.overlay, radar.status = false, false, 'off'
+        radarIcons.frame = nil
+        saveSettings()
+        chat('[SA 3D Map] Новый радар выключен. Включить: /radar3d on', -1)
+    elseif arg == 'on' then
+        settings.radar3d = true
+        saveSettings()
+        radar.failed = nil
+        if data.ok then pcall(installRadarHook) end
+        chat(radar.hooked and '[SA 3D Map] Новый радар включён'
+            or '[SA 3D Map] Не удалось включить радар: ' .. tostring(data.err or radar.status), -1)
+    else chat('[SA 3D Map] /radar3d on - включить новый радар, /radar3d off - выключить', -1) end
+end
+
 function main()
-    -- данные грузятся сразу: геометрия нужна и радару
+    -- main() запущен повторно: загрузка и обработчики уже есть, остаётся только цикл
+    data.runs = (data.runs or 0) + 1
+    if data.runs > 1 and data.runs < 6 then print('[SA 3D Map] main restarted, run ' .. data.runs) end
+    while data.ready do wait(-1) end    -- данные грузятся сразу: геометрия нужна и радару
     if not data.ok and not data.err then
         local ok, err = loadHeader()
         if not ok then data.err = err end
     end
-    pcall(data.menuBack, true)
     pcall(loadSettings)
+    if settings.map3d then pcall(data.menuBack, true) end
     data.loadFX()
     data.loadStreets()
     pcall(data.voice.scan)
@@ -4552,14 +5845,15 @@ function main()
     data.updateClock(os.clock())
     local okR, errR = pcall(loadRoads)
     if not okR then road.err = tostring(errR) end
-    if data.ok then
+    if data.ok and settings.radar3d then
         local okH, errH = pcall(installRadarHook)
         if not okH then radar.status = 'ошибка: ' .. tostring(errH) end
     end
     if isSampLoaded and isSampLoaded() then
         hookZoneEvents()
         while not isSampAvailable() do wait(100) end
-        sampRegisterChatCommand('map3d', function() cmdOpen = not cmdOpen end)
+        sampRegisterChatCommand('map3d', data.mapCommand)
+        sampRegisterChatCommand('radar3d', data.radarCommand)
         sampRegisterChatCommand('map3dinfo', function()
             chat(string.format('[SA 3D Map] menu page %d, data %s, shader %s, MSAA %dx, batches %d, triangles %d, error: %s',
                 memory.getint8(MENU_PAGE_ADDR, false), tostring(data.ok), tostring(gpu.useShader), gpu.samples,
@@ -4570,13 +5864,18 @@ function main()
                 tostring(settings.autopilot), keyName(settings.autopilotKey), tostring(ap.running), ap.status), -1)
         end)
     end
+    data.ready = true
+    while true do wait(-1) end
+end
+do
     local nextRoute, nextPrune = 0, 0
     data.perf = {}
     local lastServer = nil
-    while true do
-        wait(0)
+    data.step = function()
+        data.holdStep()
         if ui.pending and not shouldShow() then saveSettings();ui.pending=nil end
-        if cmdOpen and not isPauseMenuActive() and wasKeyPressed(vk.VK_ESCAPE) then cmdOpen = false end
+        if cmdOpen and not isPauseMenuActive() and wasKeyPressed(vk.VK_ESCAPE)
+            and os.clock() - (data.poi.typedAt or -9) > 0.4 then cmdOpen = false end
         local now = os.clock()
         -- просадки во время автопилота: в лог, сколько из кадра заняла карта (не чаще раза в 5 с)
         local pf = data.perf
@@ -4593,8 +5892,11 @@ function main()
             end
             data.perf.t = now
         else data.perf = { t = now, from = now, n = 0, sum = 0, worst = 0 } end
+        data.lastPresent = data.tPresent
         data.tPresent = 0
         data.updateClock(now)
+        local okP, errP = pcall(data.poi.tick, now)
+        if not okP and not data.poi.bad then data.poi.bad = true; print('[SA 3D Map] places: ' .. tostring(errP)) end
         local okV, errV = pcall(data.voice.update)
         if not okV and not data.voice.bad then data.voice.bad = true; print('[SA 3D Map] voice: ' .. tostring(errV)) end
         data.routeStep()        if now >= nextPrune then
@@ -4629,7 +5931,7 @@ function main()
             end
         end
         -- клавиша автопилота: запуск / остановка (не во время набора в чате, диалогов и меню)
-        if settings.autopilot and not ui.waitKey and settings.autopilotKey > 0 and wasKeyPressed(settings.autopilotKey)
+        if settings.autopilot and not ui.waitKey and not data.poi.isTyping() and settings.autopilotKey > 0 and wasKeyPressed(settings.autopilotKey)
             and not isPauseMenuActive() then
             local typing = false
             if sampIsChatInputActive then typing = sampIsChatInputActive() or sampIsDialogActive() end
