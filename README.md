@@ -15,7 +15,7 @@
 
 ## Что нужно
 
-- GTA San Andreas 1.0 US, SA-MP 0.3.7 или лаунчер Arizona RP
+- GTA San Andreas 1.0 US, SA-MP 0.3.7
 - MoonLoader 0.26+, SAMPFUNCS
 - [mimgui](https://www.blast.hk/threads/66959/), [SAMP.Lua](https://www.blast.hk/threads/14624/)
 
