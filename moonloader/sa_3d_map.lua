@@ -1,6 +1,6 @@
 script_name('SA 3D Map')
 script_author('local')
-script_version('1.1')
+script_version('1.2')
 script_description('3D-карта штата в меню паузы (пункт "Карта"). Геометрия - настоящие модели игры, рендер через Direct3D с z-буфером. /map3d - открыть вне меню, /map3d on|off, /radar3d on|off.')
 script_properties('work-in-pause')
 
@@ -231,7 +231,7 @@ local function loadHeader()
 end
 
 local function groundZ(x, y)
-    if not data.height then return 0 end
+    if not data.height or x ~= x or y ~= y then return 0 end   -- x ~= x: не число
     local n, c = data.hmN, data.hmCell
     local fx = (x - data.hmOrg) / c - 0.5
     local fy = (y - data.hmOrg) / c - 0.5
@@ -1600,6 +1600,7 @@ data.routeStep = function()
     local j = road.job
     if not j then return end
     road.deadline = os.clock() + 0.002
+    road.keep = j.co   -- не даём сборщику удалить её, пока FFI может считать её текущей
     local ok, r = coroutine.resume(j.co, j.px, j.py, j.pz, j.wx, j.wy)
     road.deadline = nil
     if ok and coroutine.status(j.co) ~= 'dead' then return end
@@ -2540,6 +2541,7 @@ addEventHandler('onScriptTerminate', function(scr)
         apStop()
         data.voice.stop()
         removeRadarHook()
+        pcall(data.arz.remove)
         releaseAll()
     end
 end)
@@ -2648,7 +2650,51 @@ function data.menuBack(off)
         memory.setint32(at, to, true)
     end
 end
+-- Клиент Arizona рисует карту в своём меню: на каждом кадре сам вызывает CMenuManager::PrintMap
+-- (0x575130), а признак меню игры включает только на время вызова. Поэтому в первый вызов внутри
+-- PrintMap (0x575141 -> 0x53FB70) ставится счётчик: "inc [n]; jmp 0x53FB70". Растёт - карта открыта.
+data.arz = { AT = 0x575141, FN = 0x53FB70, calls = 0, idle = 99 }
+pcall(ffi.cdef, 'void* __stdcall S3D_VirtualAlloc(void*, size_t, uint32_t, uint32_t) __asm__("VirtualAlloc");')
+function data.arz.install()
+    local a = data.arz
+    if a.hooked or not getModuleHandle or getModuleHandle('arizona.asi') == 0 then return end
+    if memory.getuint8(a.AT, true) ~= 0xE8 or memory.getint32(a.AT + 1, true) ~= a.FN - (a.AT + 5) then
+        print('[SA 3D Map] Arizona map: unexpected code, not hooked')
+        return
+    end
+    if not a.mem then
+        local m = ffi.C.S3D_VirtualAlloc(nil, 64, 0x3000, 0x40)   -- MEM_COMMIT + MEM_RESERVE, PAGE_EXECUTE_READWRITE
+        if m == nil then return end
+        a.mem = tonumber(ffi.cast('uintptr_t', m))
+        a.count = ffi.cast('volatile uint32_t*', a.mem + 32)
+        local c = ffi.cast('uint8_t*', a.mem)
+        c[0], c[1] = 0xFF, 0x05                                   -- inc dword [count]
+        ffi.cast('uint32_t*', a.mem + 2)[0] = a.mem + 32
+        c[6] = 0xE9                                               -- jmp FN
+        ffi.cast('int32_t*', a.mem + 7)[0] = bit.tobit(a.FN - (a.mem + 11))
+    end
+    a.calls = a.count[0]
+    memory.setint32(a.AT + 1, bit.tobit(a.mem - (a.AT + 5)), true)
+    a.hooked = true
+    print('[SA 3D Map] Arizona map: hooked')
+end
+function data.arz.remove()
+    local a = data.arz
+    if not a.hooked then return end
+    a.hooked, a.idle = false, 99
+    -- место мог занять кто-то ещё: тогда не трогаем
+    if memory.getint32(a.AT + 1, true) == bit.tobit(a.mem - (a.AT + 5)) then
+        memory.setint32(a.AT + 1, a.FN - (a.AT + 5), true)
+    end
+end
+function data.arz.step()   -- раз в кадр
+    local a = data.arz
+    if not a.hooked then return end
+    local n = a.count[0]
+    if n ~= a.calls then a.calls, a.idle = n, 0 else a.idle = a.idle + 1 end
+end
 local function menuMapActive()
+    if settings.map3d and data.arz.idle < 3 then return true end
     if not settings.map3d or not isPauseMenuActive() then return false end
     return memory.getint8(MENU_PAGE_ADDR, false) == MENU_MAP_PAGE
 end
@@ -2923,7 +2969,7 @@ local function syncZones()
     if not ok then status='events only' end
     local key=status..' '..tostring(count or '-')
     if data.zoneStatus~=key or (changes and changes>0 and os.clock()>=(data.zoneLogAt or 0)) then
-        print('1.1 zones '..key..' updates='..tostring(changes or 0))
+        print('1.2 zones '..key..' updates='..tostring(changes or 0))
         data.zoneStatus, data.zoneLogAt=key,os.clock()+10
     end
 end
@@ -5727,7 +5773,7 @@ imgui.OnFrame(shouldShow, function(self)
     local mode = flat and 'atlas' or (view.yaw == 0 and '3d-north' or '3d')
     if data.lastMapMode ~= mode then
         data.lastMapMode = mode
-        print(string.format('1.1 map=%s yaw=%.2f tilt=%.2f zones=%s',mode,view.yaw,view.tilt,tostring(next(zones) ~= nil)))
+        print(string.format('1.2 map=%s yaw=%.2f tilt=%.2f zones=%s',mode,view.yaw,view.tilt,tostring(next(zones) ~= nil)))
     end
     if flat then
         shot=request
@@ -5838,6 +5884,8 @@ function main()
     end
     pcall(loadSettings)
     if settings.map3d then pcall(data.menuBack, true) end
+    local okZ, errZ = pcall(data.arz.install)
+    if not okZ then print('[SA 3D Map] Arizona map: ' .. tostring(errZ)) end
     data.loadFX()
     data.loadStreets()
     pcall(data.voice.scan)
@@ -5872,6 +5920,7 @@ do
     data.perf = {}
     local lastServer = nil
     data.step = function()
+        data.arz.step()
         data.holdStep()
         if ui.pending and not shouldShow() then saveSettings();ui.pending=nil end
         if cmdOpen and not isPauseMenuActive() and wasKeyPressed(vk.VK_ESCAPE)
@@ -5923,8 +5972,12 @@ do
             nextRoute = now + 0.25
             local wx, wy = waypointPos()
             local px, py, pz = playerPos()
-            local ok, err = pcall(updateRoute, wx, wy, px, py, pz)
-            if not ok then route = nil; road.err = tostring(err) end
+            local okI, interior = pcall(getActiveInterior)
+            if wx and okI and interior and interior ~= 0 then road.job = nil
+            else
+                local ok, err = pcall(updateRoute, wx, wy, px, py, pz)
+                if not ok then route = nil; road.err = tostring(err) end
+            end
             if px then
                 local okA, errA = pcall(apUpdate, px, py, pz)
                 if not okA then apStop('ошибка: ' .. tostring(errA)) end
