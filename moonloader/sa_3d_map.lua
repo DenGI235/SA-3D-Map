@@ -1,6 +1,6 @@
 script_name('SA 3D Map')
 script_author('local')
-script_version('1.2')
+script_version('1.2.1')
 script_description('3D-карта штата в меню паузы (пункт "Карта"). Геометрия - настоящие модели игры, рендер через Direct3D с z-буфером. /map3d - открыть вне меню, /map3d on|off, /radar3d on|off.')
 script_properties('work-in-pause')
 
@@ -1173,7 +1173,7 @@ local function radarPresent()
     if not (range > 1 and range < 100000) or math.abs(c * c + s * s - 1) > 0.05 then return end
     local sh = radar.shot
     local wide=settings.wide and radar.blipsHooked or false
-    local overlay = settings.wide or settings.radarSize ~= 1
+    local overlay = settings.wide or settings.radarSize ~= 1 or data.mcRadar or false
     if not overlay then data.radarPixels = nil end
     local blink = false
     if os.clock() % 1 < .5 then
@@ -1602,6 +1602,7 @@ data.routeStep = function()
     road.deadline = os.clock() + 0.002
     road.keep = j.co   -- не даём сборщику удалить её, пока FFI может считать её текущей
     local ok, r = coroutine.resume(j.co, j.px, j.py, j.pz, j.wx, j.wy)
+    data.ffiHome()
     road.deadline = nil
     if ok and coroutine.status(j.co) ~= 'dead' then return end
     road.job, road.last = nil, { wx = j.wx, wy = j.wy, t = os.clock() }
@@ -1617,7 +1618,11 @@ end
 -------------------------------------------------------------------------------
 -- Рисование на радаре (вызывается игрой вместо CRadar::DrawRadarMap)
 -------------------------------------------------------------------------------
-local radarCallback, blipsCallback
+local radarCallback, blipsCallback, hudCallback, mapCallCallback
+pcall(ffi.cdef, 'uint32_t __stdcall S3D_GetTickCount(void) __asm__("GetTickCount");')
+-- игра зовёт наши перехваты, когда Lua не работает, и LuaJIT входит в них на том потоке, который последним
+-- вызывал C. После своих временных сопрограмм делаем вызов отсюда, чтобы это не была завершённая сопрограмма
+function data.ffiHome() ffi.C.S3D_GetTickCount() end
 do
 local function setTLV(v, x, y, u, w)
     v.x, v.y, v.z, v.rhw, v.color, v.u, v.v = x - 0.5, y - 0.5, 0, 1, 0xFFFFFFFF, u, w
@@ -1824,7 +1829,8 @@ end
 
 -- прямоугольный или увеличенный радар целиком рисует ImGui, круглый радар игры под ним прячется
 function data.radarOverlay()
-    return radar.blipsHooked and not radar.noMask and (settings.wide or settings.radarSize ~= 1)
+    -- с ModernCore карту рисуем всегда поверх кадра: рисунок внутри радара игры он в повторах кадров теряет (мигание)
+    return radar.blipsHooked and not radar.noMask and (settings.wide or settings.radarSize ~= 1 or data.mcRadar)
         and radar.shot.wide == settings.wide
 end
 local maskOld = ffi.new('unsigned long[1]')
@@ -1842,7 +1848,7 @@ function data.radarMask(on)
 end
 
 -- true: наша карта нарисована; false: пусть рисует игра
-local function drawRadarOurs()
+local function drawRadarOurs(fromBlips)
     if not (radar.ready and gpu.uploaded and not gpu.failed and not radar.failed and dev ~= nil and radarT.rtTex ~= nil) then return false end
     if gpu.lost or D.TestCooperativeLevel(dev) ~= 0 then gpu.lost = true; return false end
     local okI, interior = pcall(getActiveInterior)
@@ -1860,7 +1866,9 @@ local function drawRadarOurs()
         radar.mapDrawn, radar.overlay = true, true
         return true
     end
-    drawRadarMask()
+    if not fromBlips then drawRadarMask() end
+    -- из перехвата значков рамка радара уже нарисована: круг чуть меньше, чтобы её не закрыть
+    local R = fromBlips and 0.95 or 1
     vfn(radarT.sb, 4, SIG.SB_Capture)(radarT.sb)
     local ok, err = pcall(function()
         -- круг радара: точки экрана по текущему состоянию радара, текстурные координаты -
@@ -1870,7 +1878,7 @@ local function drawRadarOurs()
             if i == 0 then rx, ry = 0, 0
             else
                 local a = (i - 1) / RADAR_SEG * 2 * math.pi
-                rx, ry = math.cos(a), math.sin(a)
+                rx, ry = math.cos(a) * R, math.sin(a) * R
             end
             local sx, sy = radarPt(rx, ry)
             local xu, yu = c * rx - s * ry, s * rx + c * ry
@@ -1949,7 +1957,7 @@ local function collectRadarIcons(list, c, s, range, ox, oy)
     local _,top=radarPt(0,1)
     local places, players = {}, {}
     if radar.overlay then
-        radarIcons.frame={items=list,places=places,players=players,k=k,n=FRAME_COUNTER[0],cx=cx,cy=cy,rx=k*147,ry=math.abs(cy-top)}
+        radarIcons.frame={items=list,places=places,players=players,k=k,n=FRAME_COUNTER[0],t=os.clock(),cx=cx,cy=cy,rx=k*147,ry=math.abs(cy-top)}
         return
     end
     for _, it in ipairs(list) do
@@ -1964,7 +1972,7 @@ local function collectRadarIcons(list, c, s, range, ox, oy)
             if it.glyph == 'player' then players[#players + 1] = it else places[#places + 1] = it end
         end
     end
-    radarIcons.frame = { places = places, players = players, k = k, n = FRAME_COUNTER[0], cx=cx, cy=cy, ry=math.abs(cy-top) }
+    radarIcons.frame = { places = places, players = players, k = k, n = FRAME_COUNTER[0], t = os.clock(), cx=cx, cy=cy, ry=math.abs(cy-top) }
 end
 -- рисование поверх радара в своём состоянии устройства
 local function withRadarState(fn)
@@ -1988,7 +1996,28 @@ end
 -- CRadar::DrawBlips (иконки, стрелка игрока, север). Когда радар рисуем мы: наши значки,
 -- затем игра без своих иконок (стрелка и север поверх), затем наша метка цели
 local drawBlipsOrig = ffi.cast('void(__cdecl*)(void)', 0x588050)
+-- карта не нарисована перехватом в конце CRadar::DrawMap (на Аризоне core.asi подменяет DrawMap целиком): рисуем сами
+function radar.drawLate(where)
+    radar.mapFrame = FRAME_COUNTER[0]
+    if radar.viaBlips ~= where then radar.viaBlips = where; print('[SA 3D Map] radar: map hook is not called, drawing the map after ' .. where) end
+    radar.mapDrawn, radar.overlay = false, false
+    radar.lastCall = os.clock()
+    pcall(applyRadarZoom)
+    local okD, drawn = pcall(drawRadarOurs, true)
+    radar.overlayOk = okD and drawn and radar.overlay or false
+    if radar.overlayOk then data.radarMask(true) end
+end
+-- вызов CRadar::DrawMap из CHud::DrawRadar: сначала DrawMap (с перехватами Аризоны), затем, если надо, наша карта.
+-- Так она рисуется там же, где карта игры, и ModernCore, повторяя кадры, повторяет и её
+local drawMapFn = ffi.cast('void(__cdecl*)(void)', 0x586B00)
+mapCallCallback = function()
+    drawMapFn()
+    if radar.mapFrame ~= FRAME_COUNTER[0] then radar.drawLate('DrawMap') end
+end
 blipsCallback = function()
+    -- на Аризоне core.asi может подменить CRadar::DrawMap целиком, и перехват карты не вызывается.
+    -- Тогда карту рисуем отсюда: CHud::DrawRadar зовёт значки после рамки радара
+    if radar.mapFrame ~= FRAME_COUNTER[0] then radar.drawLate('icons') end
     local ours = radar.mapDrawn and radarIcons.hide ~= nil and radarT.sb ~= nil and not radar.failed and not gpu.lost
     radar.mapDrawn = false
     local c, s, range, ox, oy
@@ -2003,20 +2032,33 @@ blipsCallback = function()
         hid = pcall(radarIcons.hide)
         if okL and list then pcall(collectRadarIcons, list, c, s, range, ox, oy) end
     end
-    drawBlipsOrig()
+    -- то, что стояло в переходе до нас: сама игра или перехват другого мода (ModernCore)
+    ;(radar.blipsNext or drawBlipsOrig)()
     data.radarMask(false)
     if ours then
         pcall(radarIcons.restore)
         if not radar.overlay then withRadarState(function() drawRadarPin(c, s, range, ox, oy) end) end
     end
 end
+-- начало CHud::DrawRadar: в квадратном режиме прячем всё, что рисуют игра и сервер (их карту и рамку).
+-- Снимается в blipsCallback после значков
+hudCallback = function()
+    if radar.overlayOk and data.radarOverlay() then data.radarMask(true) end
+end
 radarCallback = function()
+    radar.mapFrame = FRAME_COUNTER[0]
     radar.mapDrawn, radar.overlay = false, false
     radar.lastCall = os.clock()
     pcall(applyRadarZoom)
     local ok, drawn = pcall(drawRadarOurs)
+    radar.overlayOk = ok and drawn and radar.overlay or false
     if not (ok and drawn) then drawRadarMapOrig()
     elseif radar.overlay then data.radarMask(true) end
+end
+-- код, который вызывает игра, не компилируем: выход из скомпилированного участка внутри перехвата валил lua51.dll
+for _, f in ipairs({ radarCallback, blipsCallback, hudCallback, mapCallCallback, radar.drawLate, drawRadarOurs, collectRadarIcons, withRadarState, drawRadarPin,
+    applyRadarZoom, drawRadarZones, drawRadarRoute, radarPt, radarScale, radarState, worldToRadar, data.radarMask, data.radarOverlay }) do
+    pcall(jit.off, f, true)
 end
 end -- радар
 
@@ -2028,6 +2070,8 @@ local function installRadarHook()
         radar.status = string.format('занято другим модом (%02X %08X)', opcode, bit.band(rel, 0xFFFFFFFF))
         return
     end
+    for _, k in ipairs({ 'list', 'hide', 'restore' }) do if radarIcons[k] then pcall(jit.off, radarIcons[k], true) end end
+    if data.mcRadar == nil then data.mcRadar = data.noFlatShading() or false; if data.mcRadar then print('[SA 3D Map] radar: ModernCore found, map is drawn over the frame') end end
     radar.cb = radar.cb or ffi.cast('void(__cdecl*)(void)', radarCallback)
     local addr = tonumber(ffi.cast('uintptr_t', radar.cb))
     radar.origRel = rel
@@ -2035,11 +2079,38 @@ local function installRadarHook()
     radar.hooked = true
     -- CHud::DrawRadar заканчивается "jmp CRadar::DrawBlips" (0x58AA2D -> 0x588050)
     local BLIPS_JMP_AT, BLIPS_FN = 0x58AA2D, 0x588050
-    if memory.getuint8(BLIPS_JMP_AT, true) == 0xE9 and memory.getint32(BLIPS_JMP_AT + 1, true) == BLIPS_FN - (BLIPS_JMP_AT + 5) then
+    -- переход может быть уже занят другим модом (ModernCore): встаём перед ним и потом зовём его
+    local blipsRel = memory.getint32(BLIPS_JMP_AT + 1, true)
+    local blipsTo = (BLIPS_JMP_AT + 5 + blipsRel) % 0x100000000
+    if memory.getuint8(BLIPS_JMP_AT, true) == 0xE9 then
+        radar.blipsNext = blipsTo ~= BLIPS_FN and ffi.cast('void(__cdecl*)(void)', blipsTo) or nil
+        if radar.blipsNext then print(string.format('[SA 3D Map] radar: icons hook chained before %08X', blipsTo)) end
         radar.blipsCb = radar.blipsCb or ffi.cast('void(__cdecl*)(void)', blipsCallback)
-        radar.blipsOrigRel = BLIPS_FN - (BLIPS_JMP_AT + 5)
+        radar.blipsOrigRel = blipsRel
         memory.setint32(BLIPS_JMP_AT + 1, tonumber(ffi.cast('uintptr_t', radar.blipsCb)) - (BLIPS_JMP_AT + 5), true)
         radar.blipsHooked = true
+    end
+    -- начало CHud::DrawRadar (mov eax, [0x96A7CC]) -> заглушка: call hudCallback; mov eax, [0x96A7CC]; jmp 0x58A335
+    local HUD_FN = 0x58A330
+    if radar.blipsHooked and memory.getuint32(HUD_FN, true) == 0x96A7CCA1 and memory.getuint8(HUD_FN + 4, true) == 0 then
+        pcall(ffi.cdef, 'void* __stdcall S3D_VirtualAlloc(void*, size_t, uint32_t, uint32_t) __asm__("VirtualAlloc");')
+        radar.hudCb = radar.hudCb or ffi.cast('void(__cdecl*)(void)', hudCallback)
+        radar.hudStub = radar.hudStub or ffi.cast('uint8_t*', ffi.C.S3D_VirtualAlloc(nil, 32, 0x3000, 0x40))
+        local m = radar.hudStub
+        local a = tonumber(ffi.cast('uintptr_t', m))
+        m[0] = 0xE8; ffi.cast('int32_t*', m + 1)[0] = tonumber(ffi.cast('uintptr_t', radar.hudCb)) - (a + 5)
+        m[5] = 0xA1; ffi.cast('uint32_t*', m + 6)[0] = 0x96A7CC
+        m[10] = 0xE9; ffi.cast('int32_t*', m + 11)[0] = (HUD_FN + 5) - (a + 15)
+        memory.setint32(HUD_FN + 1, a - (HUD_FN + 5), true)
+        memory.setuint8(HUD_FN, 0xE9, true)
+        radar.hudHooked = true
+    end
+    -- call CRadar::DrawMap внутри CHud::DrawRadar
+    local CALL_AT = 0x58A38A
+    if memory.getuint8(CALL_AT, true) == 0xE8 and memory.getint32(CALL_AT + 1, true) == 0x586B00 - (CALL_AT + 5) then
+        radar.mapCallCb = radar.mapCallCb or ffi.cast('void(__cdecl*)(void)', mapCallCallback)
+        memory.setint32(CALL_AT + 1, tonumber(ffi.cast('uintptr_t', radar.mapCallCb)) - (CALL_AT + 5), true)
+        radar.mapCallHooked = true
     end
     radar.status = 'on'
 end
@@ -2051,6 +2122,15 @@ local function removeRadarHook()
     if radar.blipsHooked then
         memory.setint32(0x58AA2D + 1, radar.blipsOrigRel, true)
         radar.blipsHooked = false
+    end
+    if radar.mapCallHooked then
+        memory.setint32(0x58A38A + 1, 0x586B00 - (0x58A38A + 5), true)
+        radar.mapCallHooked = false
+    end
+    if radar.hudHooked then
+        memory.setuint8(0x58A330, 0xA1, true)
+        memory.setuint32(0x58A331, 0x0096A7CC, true)
+        radar.hudHooked = false
     end
 end
 
@@ -2325,6 +2405,7 @@ local function work()
     end
     deadline = os.clock() + 0.002
     local ok, res = coroutine.resume(job.co, job.file, job.out)
+    data.ffiHome()
     deadline = nil
     if ok and coroutine.status(job.co) ~= 'dead' then return end
     if not ok then print('[SA 3D Map] sound normalization: ' .. tostring(res)); res = nil end
@@ -5699,6 +5780,15 @@ imgui.OnInitialize(function()
     style.FrameBorderSize = 0
 end)
 
+pcall(ffi.cdef, 'typedef struct { uint32_t cbSize, flags; void *hCursor; int32_t x, y; } S3D_CURSORINFO; int __stdcall S3D_GetCursorInfo(S3D_CURSORINFO*) __asm__("GetCursorInfo");')
+data.cursorInfo = ffi.new('S3D_CURSORINFO')
+function data.systemCursor()
+    local ci = data.cursorInfo
+    ci.cbSize = ffi.sizeof(ci)
+    local ok, r = pcall(ffi.C.S3D_GetCursorInfo, ci)
+    return ok and r ~= 0 and bit.band(ci.flags, 1) ~= 0 and ci.hCursor ~= nil
+end
+
 imgui.OnFrame(shouldShow, function(self)
     local io = imgui.GetIO()
     -- one cursor only: mimgui's Windows cursor and the game's menu cursor used to fight and blink;
@@ -5825,9 +5915,10 @@ imgui.OnFrame(shouldShow, function(self)
     imgui.PopStyleColor(6)
     if fonts.body then imgui.PopFont() end
 
-    -- our own steady mouse arrow
+    -- our own steady mouse arrow. Не рисуем, если на экране уже есть курсор Windows
+    -- (Аризона показывает свой, и курсоров было два)
     local mp = io.MousePos
-    if mp.x > -1000 then
+    if mp.x > -1000 and not data.systemCursor() then
         local fg = lib.igGetForegroundDrawList()
         local s = fonts.scale
         local x, y = mp.x, mp.y
@@ -5906,7 +5997,7 @@ function main()
             chat(string.format('[SA 3D Map] menu page %d, data %s, shader %s, MSAA %dx, batches %d, triangles %d, error: %s',
                 memory.getint8(MENU_PAGE_ADDR, false), tostring(data.ok), tostring(gpu.useShader), gpu.samples,
                 stats.batches, stats.prims, tostring(data.err or gpu.failed)), -1)
-            chat(string.format('[SA 3D Map] radar %s (ready %s, zoom %.2f, error %s), roads %s %s, route %s points',
+            chat(string.format('[SA 3D Map] radar %s' .. (radar.viaBlips and ' via icons' or '') .. ' (ready %s, zoom %.2f, error %s), roads %s %s, route %s points',
                 radar.status, tostring(radar.ready), settings.radarZoom, tostring(radar.failed), tostring(road.ok), tostring(road.err or ''), route and route.n or 0), -1)
             chat(string.format('[SA 3D Map] autopilot enabled %s, key %s, running %s, status: %s',
                 tostring(settings.autopilot), keyName(settings.autopilotKey), tostring(ap.running), ap.status), -1)
@@ -6003,8 +6094,10 @@ local RADAR_FRAME_COUNTER = ffi.cast('uint32_t*', 0xB7CB4C)
 imgui.OnFrame(function()
     local fr = radarIcons.frame
     if not fr or not radarIcons.drawIm then return false end
-    local d = RADAR_FRAME_COUNTER[0] - fr.n
-    return d >= 0 and d <= 1 and not shouldShow() and not isPauseMenuActive()
+    -- по времени, а не по счётчику кадров игры: с ModernCore он идёт с частотой физики (100 в секунду),
+    -- а экран обновляется реже, и проверка "не старше кадра" то проходила, то нет - радар мигал
+    local d = os.clock() - (fr.t or 0)
+    return d >= 0 and d < 0.1 and not shouldShow() and not isPauseMenuActive()
 end, function(self)
     self.HideCursor = true
     local ok, err = pcall(radarIcons.drawIm, imgui.GetBackgroundDrawList(), radarIcons.frame)
